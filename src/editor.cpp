@@ -426,7 +426,7 @@ bool editRule(QWidget* parent,Editor& editor,Obj& rule,const mail::Message* seed
         labels->addWidget(preset);
         labels->addWidget(use);
         use->setEnabled(preset->count()>0);
-        QObject::connect(use,&QPushButton::clicked,&dialog,[&]{
+        QObject::connect(use,&QPushButton::clicked,&dialog,[preset,seed,expression,name,&rule]{
             const auto key=value(preset);
             const auto v=fromMessage(*seed,key);
             // Use the selected header as the first comparison.

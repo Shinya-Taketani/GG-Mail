@@ -63,10 +63,16 @@ int main(int argc,char** argv) {
     m.headers={{"reply-to","other@example.org"}};
     QTimer::singleShot(0,[] {
         auto* w=dialog("ruleEditor");
+        choose(child<QComboBox>(w,"messageField"),"subject");
+        click(w,"useField");
+        CHECK(child<QComboBox>(w,"conditionField")->currentData().toString()=="subject");
+        CHECK(child<QLineEdit>(w,"conditionValue")->text()=="Report");
+        CHECK(child<QLineEdit>(w,"ruleName")->text()=="Report");
+        child<QLineEdit>(w,"ruleName")->setText("For testing");
         choose(child<QComboBox>(w,"messageField"),"reply-to");
         click(w,"useField");
         CHECK(child<QLineEdit>(w,"conditionValue")->text()=="other@example.org");
-        child<QLineEdit>(w,"ruleName")->setText("For testing");
+        CHECK(child<QLineEdit>(w,"ruleName")->text()=="For testing");
         choose(child<QComboBox>(w,"conditionOp"),"eq");
         CHECK(child<QComboBox>(w,"actionValue")->currentData().toString()=="受信/News");
         QTimer::singleShot(0,[]{

@@ -1,0 +1,31 @@
+# 文字コードは開発規約で UTF-8 とする。Git 属性は改行を制御する。
+* text=auto eol=lf
+
+*.cpp text eol=lf
+*.hpp text eol=lf
+*.h text eol=lf
+CMakeLists.txt text eol=lf
+*.cmake text eol=lf
+*.ui text eol=lf
+*.ts text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.desktop text eol=lf
+*.in text eol=lf
+examples/** text eol=lf
+
+# バイナリは改行変換しない。
+*.png binary -eol
+*.jpg binary -eol
+*.jpeg binary -eol
+*.gif binary -eol
+*.webp binary -eol
+*.ico binary -eol
+*.pdf binary -eol
+*.zip binary -eol
+*.qm binary -eol

@@ -1,0 +1,77 @@
+name: GG-Mail CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+# feature ブランチへの push では起動せず、同じ PR 更新の二重実行を避ける。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  QT_QPA_PLATFORM: offscreen
+  LANG: C.UTF-8
+  LC_ALL: C.UTF-8
+
+jobs:
+  linux-debug:
+    name: linux-debug
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - name: チェックアウト
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 依存パッケージの導入
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake ninja-build pkg-config python3 \
+            qt6-base-dev qt6-base-dev-tools qt6-tools-dev qt6-tools-dev-tools \
+            qt6-l10n-tools qt6-qpa-plugins libpcre2-dev zlib1g-dev fonts-noto-cjk
+
+      - name: Debug の設定
+        run: cmake --preset debug
+
+      - name: Debug のビルドと翻訳ファイルの生成
+        run: cmake --build --preset debug
+
+      - name: 標準テストと3言語 UI 試験
+        run: ctest --preset debug --no-tests=error --output-on-failure --output-junit "$RUNNER_TEMP/gg-mail-ctest.xml"
+
+      - name: 既存13件の実行と成功を照合
+        run: |
+          python3 - "$RUNNER_TEMP/gg-mail-ctest.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          from collections import Counter
+
+          required = {
+              "native", "draft", "store", "engine", "rules_import", "filestore",
+              "migration", "editor", "filterui", "ui_ja", "ui_en", "ui_zh", "import_zip",
+          }
+          root = ET.parse(sys.argv[1]).getroot()
+          cases = list(root.iter("testcase"))
+          counts = Counter(case.get("name") for case in cases)
+          missing = required - counts.keys()
+          duplicates = {name for name, count in counts.items() if count > 1}
+          unsuccessful = {
+              case.get("name", "(名前なし)") for case in cases
+              if case.get("status") != "run"
+              or any(case.find(tag) is not None for tag in ("skipped", "failure", "error"))
+          }
+          if missing or duplicates or unsuccessful:
+              print("欠落:", sorted(missing))
+              print("重複:", sorted(str(name) for name in duplicates))
+              print("未実行・失敗:", sorted(unsuccessful))
+              sys.exit(1)
+          print(f"既存13件すべて成功（追加を含む合計 {len(cases)} 件）")
+          PY

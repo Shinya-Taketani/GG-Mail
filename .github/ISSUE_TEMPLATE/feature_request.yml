@@ -1,0 +1,51 @@
+name: 機能提案
+description: 利用場面、希望動作、受入条件を共有します。
+body:
+  - type: markdown
+    attributes:
+      value: |
+        このリポジトリの Issue は公開されます。
+        個人情報、実メール・添付、認証情報、実際の設定を投稿しないでください。
+        架空の例で説明し、実際の ZIP・生ログ・実画面を添付する必要はありません。
+  - type: textarea
+    id: problem
+    attributes:
+      label: 解決したい問題
+      description: 現在どのような不便があるかを記入してください。
+    validations:
+      required: true
+  - type: textarea
+    id: use_case
+    attributes:
+      label: 利用場面
+      description: 誰が、どの操作のときに必要かを架空の例で説明してください。
+    validations:
+      required: false
+  - type: textarea
+    id: behavior
+    attributes:
+      label: 希望動作
+      description: 入力、操作、結果を記入してください。
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 受入条件
+      description: どの結果を確認できれば完了と判断するかを記入してください。
+    validations:
+      required: false
+  - type: input
+    id: requirement_ids
+    attributes:
+      label: 関連要件ID
+      placeholder: 例：F06、R04（不明なら空欄）
+    validations:
+      required: false
+  - type: textarea
+    id: compatibility_safety
+    attributes:
+      label: 互換性と安全面への影響
+      description: 既存データ・原本・保存と復旧・通信・権限・重複処理への影響。未確認なら「不明」としてください。
+    validations:
+      required: false

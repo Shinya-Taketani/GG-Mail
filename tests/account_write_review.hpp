@@ -4,6 +4,7 @@
 #include <fstream>
 #include <map>
 #include <set>
+#include <iostream>
 
 namespace review_account_write {
 inline void check(bool condition) { if(!condition) throw std::runtime_error("account write review assertion failed"); }
@@ -114,6 +115,153 @@ inline void draftFolderExchange() {
     check(refused([&]{selected.createDraft(message());})&&exchanged);
     check(files(fixture.root/"Local/草稿").empty()&&files(fixture.root/"Local/retained-drafts").empty());
 }
+// R1: the parent account remains unchanged; only the actual draft directory is
+// exchanged with a second account after selection, before any draft FD is used.
+inline void selectedDraftDirectoryExchange() {
+    int denied=0,unchanged=0;
+    for(bool managed:{false,true})for(bool afterLock:{false,true}) {
+        Fixture fixture;
+        const auto first=managed?fixture.locator->registerMailbox(fixture.locator->newMailbox().token,0):
+            fixture.locator->resolve(fixture.root/"Local");
+        const auto second=fixture.locator->registerMailbox(fixture.locator->newMailbox().token,
+            fixture.locator->view().revision);
+        gg::Account other(second.account,fixture.locator);other.createDraft(message());
+        const auto firstDrafts=managed?first.drafts:first.account/"草稿";
+        const auto secondDrafts=second.drafts,hold=fixture.root/"drafts-exchange-held";
+        std::map<std::string,std::string> injected;
+        bool exchanged=false;
+        auto exchange=[&] {
+            std::filesystem::rename(firstDrafts,hold);
+            std::filesystem::rename(secondDrafts,firstDrafts);
+            std::filesystem::rename(hold,secondDrafts);
+            exchanged=true;injected=files(fixture.root);
+        };
+        gg::Account selected(first.account,fixture.locator,[&](const char* stage) {
+            if(afterLock&&!exchanged&&std::string(stage)=="after-lock")exchange();
+        });
+        if(!afterLock)exchange();
+        try{selected.createDraft(message());}
+        catch(const gg::registry::Error& error) {
+            if(error.code==gg::registry::Code::Reconfirm)++denied;
+        }
+        check(exchanged);
+        if(files(fixture.root)==injected)++unchanged;
+    }
+    std::cout<<"R1 selected draft directory: denied="<<denied<<"/4 unchanged="<<unchanged<<"/4\n";
+    check(denied==4&&unchanged==4);
+}
+inline void missingLegacyDraftDirectory() {
+    {
+        Fixture fixture;check(std::filesystem::remove(fixture.root/"Local/草稿"));
+        gg::Account selected(fixture.root/"Local",fixture.locator);
+        const auto first=selected.createDraft(message()),second=selected.createDraft(message());
+        check(first!=second&&files(first.parent_path()).size()==2);
+        check(mail::readDraft(first).body==message().body&&mail::readDraft(second).body==message().body);
+    }
+    int denied=0;
+    for(const auto stage:{"before-call","after-lock","before-draft-publish"}) {
+        Fixture fixture;check(std::filesystem::remove(fixture.root/"Local/草稿"));
+        bool competing=false;std::map<std::string,std::string> injected;
+        auto compete=[&] {
+            mail::makeFolder(fixture.root/"Local/草稿");
+            mail::saveDraft(fixture.root/"Local/草稿",message());
+            competing=true;injected=files(fixture.root/"Local");
+        };
+        gg::Account selected(fixture.root/"Local",fixture.locator,[&](const char* point) {
+            if(!competing&&std::string(stage)==point)compete();
+        });
+        if(std::string(stage)=="before-call")compete();
+        try{selected.createDraft(message());}
+        catch(const gg::registry::Error& error){if(error.code==gg::registry::Code::Reconfirm)++denied;}
+        check(competing&&files(fixture.root/"Local")==injected);
+    }
+    check(denied==3);
+    {
+        Fixture fixture;const auto box=fixture.locator->registerMailbox(fixture.locator->newMailbox().token,0);
+        gg::Account selected(box.account,fixture.locator);check(std::filesystem::remove(box.drafts));
+        bool rejected=false;try{selected.createDraft(message());}
+        catch(const gg::registry::Error& error){rejected=error.code==gg::registry::Code::Reconfirm;}
+        check(rejected&&!std::filesystem::exists(box.drafts));
+    }
+    std::cout<<"R1 missing drafts: normal=2 competing-denied="<<denied<<"/3 managed-not-repaired=1\n";
+}
+inline void lightweightReferences() {
+    Fixture fixture;
+    const auto reference=gg::Account(fixture.root/"Local",fixture.locator).reference();
+    gg::Account reopened(reference,fixture.locator);check(reopened.writable());
+    check(reopened.reference()==reference);
+    std::filesystem::rename(fixture.root/"Local/草稿",fixture.root/"Local/retained-drafts");
+    mail::makeFolder(fixture.root/"Local/草稿");
+    const auto injected=files(fixture.root);bool rejected=false;
+    try{gg::Account changed(reference,fixture.locator);}
+    catch(const gg::registry::Error& error){rejected=error.code==gg::registry::Code::Reconfirm;}
+    check(rejected&&!reopened.writable()&&files(fixture.root)==injected);
+    Fixture parentFixture;const auto parentReference=gg::Account(parentFixture.root/"Local",parentFixture.locator).reference();
+    replace(parentFixture);rejected=false;
+    try{gg::Account changed(parentReference,parentFixture.locator);}
+    catch(const gg::registry::Error& error){rejected=error.code==gg::registry::Code::Reconfirm;}
+    check(rejected);
+    Fixture listedFixture;
+    const auto listed=listedFixture.locator->resolve(listedFixture.root/"Local");
+    replace(listedFixture);const auto injectedListing=files(listedFixture.root);
+    auto stale=gg::Account::forListing(listed,listedFixture.locator);
+    bool referenceRejected=false,writeRejected=false;
+    try{stale.reference();}
+    catch(const gg::registry::Error& error){referenceRejected=error.code==gg::registry::Code::Reconfirm;}
+    try{stale.createDraft(message());}
+    catch(const gg::registry::Error& error){writeRejected=error.code==gg::registry::Code::Reconfirm;}
+    check(referenceRejected&&writeRejected&&!stale.writable()&&files(listedFixture.root)==injectedListing);
+    auto valid=gg::Account::forListing(listedFixture.locator->resolve(listedFixture.root/"Local"),listedFixture.locator);
+    check(valid.writable()&&!valid.folders().isEmpty()&&valid.reference().storage.account==listedFixture.root/"Local");
+}
+inline void draftResultConfirmation() {
+    int saved=0,blocked=0;
+    for(int alteration=0;alteration<5;++alteration) {
+        Fixture fixture;bool renamed=false,prepared=false;gg::DraftReceipt receipt;
+        gg::Account selected(fixture.root/"Local",fixture.locator,[&](const char* stage) {
+            if(std::string(stage)=="after-temp-open")prepared=receipt.available();
+            if(std::string(stage)=="after-rename"){renamed=true;throw std::bad_alloc();}
+        });
+        bool uncertain=false;
+        try{selected.createDraft(message(),&receipt);}
+        catch(const gg::registry::Error& error){uncertain=error.code==gg::registry::Code::Uncertain;}
+        check(uncertain&&renamed&&prepared&&receipt.available());
+        auto entries=mail::children(fixture.root/"Local/草稿",false);check(entries.size()==1);
+        const auto file=entries.front();
+        if(alteration==1)std::filesystem::remove(file);
+        if(alteration==2){std::ofstream stream(file,std::ios::binary|std::ios::app);stream<<"changed";}
+        if(alteration==3) {
+            const auto original=files(file.parent_path());check(original.size()==1);
+            std::filesystem::rename(file,fixture.root/"old-draft-file");
+            std::ofstream stream(file,std::ios::binary);stream<<original.begin()->second;
+        }
+        if(alteration==4) {
+            std::filesystem::rename(fixture.root/"Local/草稿",fixture.root/"retained-drafts");
+            mail::makeFolder(fixture.root/"Local/草稿");
+        }
+        const auto injected=files(fixture.root);
+        try {
+            const auto result=selected.confirmDraft(receipt);
+            if(alteration==0){check(result==file&&mail::readDraft(*result).body==message().body);++saved;}
+            else check(false);
+        }catch(const gg::registry::Error& error) {
+            check(alteration!=0&&(error.code==gg::registry::Code::Uncertain||error.code==gg::registry::Code::Reconfirm));++blocked;
+        }
+        check(files(fixture.root)==injected);
+    }
+    {
+        Fixture fixture;
+        gg::Account selected(fixture.root/"Local",fixture.locator,[](const char* stage) {
+            if(std::string(stage)=="before-rename")throw gg::registry::Error(gg::registry::Code::Reconfirm);
+        });
+        gg::DraftReceipt receipt;bool rejected=false;
+        try{selected.createDraft(message(),&receipt);}
+        catch(const gg::registry::Error& error){rejected=error.code==gg::registry::Code::Reconfirm;}
+        check(rejected&&receipt.available()&&!selected.confirmDraft(receipt)&&files(fixture.root/"Local/草稿").empty());
+    }
+    std::cout<<"R6 receipt: saved="<<saved<<" blocked="<<blocked<<" rejected-not-committed=1\n";
+    check(saved==1&&blocked==4);
+}
 inline void rulesGenerationCollision() {
     Fixture fixture;gg::Account selected(fixture.root/"Local",fixture.locator);
     selected.save(selected.book());const auto book=selected.book();
@@ -125,5 +273,5 @@ inline void rulesGenerationCollision() {
     try{selected.save(book);}catch(const gg::registry::Error& error){conflict=error.code==gg::registry::Code::Conflict;}
     check(conflict&&files(selected.base)==original&&directories(selected.base)==structure&&selected.book()==book);
 }
-inline void run() {staleSelection();normalRetainedSelection();lockedTargetExchange();sidecarEntityExchange();draftFolderExchange();rulesGenerationCollision();}
+inline void run() {staleSelection();normalRetainedSelection();lockedTargetExchange();sidecarEntityExchange();draftFolderExchange();selectedDraftDirectoryExchange();missingLegacyDraftDirectory();lightweightReferences();draftResultConfirmation();rulesGenerationCollision();}
 }

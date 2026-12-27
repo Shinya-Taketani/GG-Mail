@@ -1081,5 +1081,49 @@
             <source>閲覧・草稿保存・振り分け・ルール移行の試作版です。ネットワークでの送受信は行いません。</source>
             <translation>邮件阅读、草稿保存、筛选和规则迁移的试用版。不会通过网络收发邮件。</translation>
         </message>
+        <message>
+            <source>保存先が変更された可能性があります。入力内容を保持しています。「保存先を再確認」で現在の対象を確認してから保存してください。</source>
+            <translation>保存位置可能已更改。输入内容已保留。请先点击“重新确认保存位置”确认当前目标，再保存。</translation>
+        </message>
+        <message>
+            <source>保存先を再確認</source>
+            <translation>重新确认保存位置</translation>
+        </message>
+        <message>
+            <source>保存先を確認できません。入力内容を保持しています。対象を復旧してから再確認してください。</source>
+            <translation>无法验证保存位置。输入内容已保留。请恢复目标后重新确认。</translation>
+        </message>
+        <message>
+            <source>保存結果をまだ確認できません。入力内容を保持しています。重複を防ぐため再保存を停止しています。</source>
+            <translation>仍无法确认保存结果。输入内容已保留。为防止重复，已停止再次保存。</translation>
+        </message>
+        <message>
+            <source>保存結果を確認</source>
+            <translation>确认保存结果</translation>
+        </message>
+        <message>
+            <source>保存結果を確認できません。入力内容を保持しています。「保存結果を確認」で同じ草稿を確認してください。再保存は停止しています。</source>
+            <translation>无法确认保存结果。输入内容已保留。请点击“确认保存结果”检查同一草稿。已停止再次保存。</translation>
+        </message>
+        <message>
+            <source>利用できるファイル数が不足しています。他の処理を閉じて「保存先を再確認」を押してください。入力内容は保持しています。</source>
+            <translation>打开的文件过多。请关闭其他操作，然后点击“重新确认保存位置”。输入内容已保留。</translation>
+        </message>
+        <message>
+            <source>利用できるファイル数が不足しています。他の処理を閉じて再試行してください。</source>
+            <translation>打开的文件过多。请关闭其他操作后重试。</translation>
+        </message>
+        <message>
+            <source>未保存であることを確認しました。入力内容を確認し、保存ボタンを押してください。</source>
+            <translation>已确认草稿未保存。请检查输入内容，然后点击保存。</translation>
+        </message>
+        <message>
+            <source>現在の「%1 / 草稿」を保存先として確認しますか？ 入力内容を保持して、本人の保存操作を待ちます。</source>
+            <translation>是否确认将当前“%1 / 草稿”作为保存位置？输入内容将保留，等待您点击保存。</translation>
+        </message>
+        <message>
+            <source>保存先の実体が変更されています。現在の「%1 / 草稿」を新しい保存先として確認しますか？ 入力内容を保持して、本人の保存操作を待ちます。</source>
+            <translation>保存位置的实际目录已更改。是否确认将当前“%1 / 草稿”作为新的保存位置？输入内容将保留，等待您点击保存。</translation>
+        </message>
     </context>
 </TS>

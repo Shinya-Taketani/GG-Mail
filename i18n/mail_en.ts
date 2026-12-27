@@ -1081,5 +1081,49 @@
             <source>閲覧・草稿保存・振り分け・ルール移行の試作版です。ネットワークでの送受信は行いません。</source>
             <translation>Prototype for reading mail, saving drafts, filtering and migrating rules. No network delivery.</translation>
         </message>
+        <message>
+            <source>保存先が変更された可能性があります。入力内容を保持しています。「保存先を再確認」で現在の対象を確認してから保存してください。</source>
+            <translation>The destination may have changed. Your input is retained. Use “Reconfirm destination” to confirm the current target before saving.</translation>
+        </message>
+        <message>
+            <source>保存先を再確認</source>
+            <translation>Reconfirm destination</translation>
+        </message>
+        <message>
+            <source>保存先を確認できません。入力内容を保持しています。対象を復旧してから再確認してください。</source>
+            <translation>The destination cannot be verified. Your input is retained. Restore the target, then reconfirm it.</translation>
+        </message>
+        <message>
+            <source>保存結果をまだ確認できません。入力内容を保持しています。重複を防ぐため再保存を停止しています。</source>
+            <translation>The save result is still unknown. Your input is retained. Saving again is blocked to prevent duplicates.</translation>
+        </message>
+        <message>
+            <source>保存結果を確認</source>
+            <translation>Check save result</translation>
+        </message>
+        <message>
+            <source>保存結果を確認できません。入力内容を保持しています。「保存結果を確認」で同じ草稿を確認してください。再保存は停止しています。</source>
+            <translation>The save result is unknown. Your input is retained. Use “Check save result” to verify this same draft. Saving again is blocked.</translation>
+        </message>
+        <message>
+            <source>利用できるファイル数が不足しています。他の処理を閉じて「保存先を再確認」を押してください。入力内容は保持しています。</source>
+            <translation>Too many files are open. Close other operations, then choose “Reconfirm destination”. Your input is retained.</translation>
+        </message>
+        <message>
+            <source>利用できるファイル数が不足しています。他の処理を閉じて再試行してください。</source>
+            <translation>Too many files are open. Close other operations, then try again.</translation>
+        </message>
+        <message>
+            <source>未保存であることを確認しました。入力内容を確認し、保存ボタンを押してください。</source>
+            <translation>The draft was not saved. Review your input and press Save when ready.</translation>
+        </message>
+        <message>
+            <source>現在の「%1 / 草稿」を保存先として確認しますか？ 入力内容を保持して、本人の保存操作を待ちます。</source>
+            <translation>Confirm the current “%1 / Drafts” as the destination? Your input will be retained until you choose Save.</translation>
+        </message>
+        <message>
+            <source>保存先の実体が変更されています。現在の「%1 / 草稿」を新しい保存先として確認しますか？ 入力内容を保持して、本人の保存操作を待ちます。</source>
+            <translation>The destination entity has changed. Confirm the current “%1 / Drafts” as the new destination? Your input will be retained until you choose Save.</translation>
+        </message>
     </context>
 </TS>

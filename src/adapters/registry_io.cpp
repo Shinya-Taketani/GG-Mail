@@ -73,6 +73,10 @@ QJsonObject strictObject(const QByteArray& bytes) {
 }
 
 namespace gg::registry::io {
+int checkedDescriptor(int descriptor){
+    if(descriptor<0)throw Error(errno==EMFILE||errno==ENFILE?Code::Resource:Code::Permission);
+    return descriptor;
+}
 namespace {
 using mail::draft_detail::Fd;
 void component(const std::string& s){require(mail::native_detail::safePart(s));}
@@ -89,7 +93,7 @@ Identity ident(const struct stat& s){return {QString::number(qulonglong(s.st_dev
 }
 Directory::Directory(const fs::path& path,bool create,bool privateLeaf):path_(path),privateLeaf_(privateLeaf){
     require(path.is_absolute()&&path!=path.root_path()&&path.native().find('\0')==std::string::npos);
-    Fd current(::open("/",O_RDONLY|O_DIRECTORY|O_CLOEXEC));
+    Fd current(checkedDescriptor(::open("/",O_RDONLY|O_DIRECTORY|O_CLOEXEC)));
     struct stat anchor{};require(!::fstat(current.value,&anchor));const auto rootOwner=anchor.st_uid;
     fs::path privateStart,walked="/";
     if(privateLeaf)for(const auto& part:path.relative_path()){
@@ -103,7 +107,7 @@ Directory::Directory(const fs::path& path,bool create,bool privateLeaf):path_(pa
         created_=false;
         if(create){if(!::mkdirat(current.value,part.c_str(),0700)){created_=true;require(!::fsync(current.value),Code::Uncertain);}else require(errno==EEXIST,Code::Permission);}
         int raw=::openat(current.value,part.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-        require(raw>=0,Code::Permission);Fd next(raw);struct stat s{};require(!::fstat(next.value,&s));
+        Fd next(checkedDescriptor(raw));struct stat s{};require(!::fstat(next.value,&s));
         walked/=part;privateTree=privateTree||walked==privateStart;
         directoryMode(s,privateTree||(privateLeaf && part==path.filename()),rootOwner);std::swap(current.value,next.value);
     }
@@ -117,7 +121,7 @@ void Directory::check() const {Directory named(path_,false,privateLeaf_);require
 Directory Directory::child(const std::string& name,bool create) const {
     component(name);check();
     if(create){if(!::mkdirat(fd_,name.c_str(),0700))require(!::fsync(fd_),Code::Uncertain);else require(errno==EEXIST,Code::Permission);}
-    int raw=::openat(fd_,name.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);require(raw>=0,Code::Permission);
+    int raw=checkedDescriptor(::openat(fd_,name.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
     Fd next(raw);struct stat s{};require(!::fstat(next.value,&s));directoryMode(s,true,::geteuid());
     Directory out(next.value,path_/name,true);next.value=-1;return out;
 }
@@ -127,13 +131,16 @@ Directory Directory::exclusiveChild(const std::string& name) const {
     require(!::fsync(fd_),Code::Uncertain);
     return child(name);
 }
-void Directory::publishChild(const std::string& temporary,const std::string& finalName,const Checkpoint& hook) const {
-    component(temporary);component(finalName);auto staged=child(temporary);
+void Directory::publishChild(const Directory& staged,const std::string& finalName,const Checkpoint& hook) const {
+    const auto temporary=staged.path().filename().native();component(temporary);component(finalName);
+    require(staged.path().parent_path()==path_,Code::Invalid);
     if(hook)hook("before-publish");check();staged.check();
     require(!::renameat2(fd_,temporary.c_str(),fd_,finalName.c_str(),RENAME_NOREPLACE),Code::Conflict);
     try {
         if(hook)hook("after-publish");
+        auto published=child(finalName);require(published.identity()==staged.identity(),Code::Reconfirm);
         if(hook)hook("before-publish-sync");
+        published.check();
         require(!::fsync(fd_),Code::Uncertain);
     }catch(...){throw Error(Code::Uncertain);}
 }
@@ -141,7 +148,7 @@ std::optional<QByteArray> Directory::read(const std::string& name) const {
     component(name);check();struct stat before{};
     if(::fstatat(fd_,name.c_str(),&before,AT_SYMLINK_NOFOLLOW)){require(errno==ENOENT,Code::Permission);return {};}
     require(S_ISREG(before.st_mode),Code::Permission);
-    int raw=::openat(fd_,name.c_str(),O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC);require(raw>=0,Code::Permission);Fd file(raw);fileMode(file.value);
+    int raw=checkedDescriptor(::openat(fd_,name.c_str(),O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC));Fd file(raw);fileMode(file.value);
     struct stat s{};require(!::fstat(file.value,&s)&&s.st_dev==before.st_dev&&s.st_ino==before.st_ino,Code::Conflict);
     require(s.st_size>=0&&s.st_size<=4*1024*1024);QByteArray out;char buf[16384];
     for(;;){auto n=::read(file.value,buf,sizeof buf);if(n<0&&errno==EINTR)continue;require(n>=0&&out.size()+n<=4*1024*1024);if(!n)break;out.append(buf,n);}
@@ -154,7 +161,7 @@ void Directory::write(const std::string& name,const QJsonObject& object,const st
     component(name);check();require(read(name)==expected,Code::Conflict);
     const auto bytes=QJsonDocument(object).toJson(QJsonDocument::Compact)+'\n';require(bytes.size()<=4*1024*1024);
     const auto tmp="."+newId().toStdString()+".tmp";
-    int raw=::openat(fd_,tmp.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);require(raw>=0,Code::Permission);Fd file(raw);bool renamed=false;
+    int raw=checkedDescriptor(::openat(fd_,tmp.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600));Fd file(raw);bool renamed=false;
     auto point=[&](const char* s){if(hook)hook(s);};
     try {
         require(!::fchmod(file.value,0600),Code::Permission);point("before-write");
@@ -166,7 +173,7 @@ void Directory::write(const std::string& name,const QJsonObject& object,const st
     }catch(...){if(!renamed)::unlinkat(fd_,tmp.c_str(),0);else throw Error(Code::Uncertain);throw;}
 }
 WriteLock::WriteLock(const Directory& dir){
-    dir.check();fd_=::openat(dir.fd(),"write.lock",O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);
+    dir.check();fd_=checkedDescriptor(::openat(dir.fd(),"write.lock",O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600));
     try{require(fd_>=0,Code::Permission);fileMode(fd_);require(!::fsync(dir.fd()),Code::Permission);require(!::flock(fd_,LOCK_EX|LOCK_NB),Code::Busy);}
     catch(...){if(fd_>=0)::close(fd_);fd_=-1;throw;}
 }

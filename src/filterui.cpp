@@ -354,12 +354,12 @@ void migrate(QWidget* parent,const Account& active,const Query& q,QString path) 
     layout->addRow(FilterUI::tr("文字コード"),encoding);
     encoding->addItems({FilterUI::tr("自動検出"),"UTF-8","CP932"});
     QStringList accounts;
-    std::vector<std::shared_ptr<Account>> targets;
+    std::vector<AccountReference> targets;
     for(const auto& box:active.locator->list()){
         if(!box.writable||box.needsReview)continue;
         const auto name=pathString(box.account.filename());
         if(accounts.contains(name))continue;
-        try{targets.push_back(std::make_shared<Account>(box.account,active.locator));}
+        try{auto candidate=Account::forListing(box,active.locator);targets.push_back(candidate.reference());}
         catch(const registry::Error& e){
             if(e.code==registry::Code::Permission||e.code==registry::Code::Reconfirm)continue;
             throw;
@@ -405,7 +405,8 @@ void migrate(QWidget* parent,const Account& active,const Query& q,QString path) 
         // A single file carries no source name. Bind to the chosen account so
         // a later import via the matching archive cannot duplicate the rules.
         if(src.account.isEmpty())src.account=to->currentText();
-        const auto& account=*targets.at(std::size_t(to->currentIndex()-1));
+        const auto selected=std::make_shared<Account>(targets.at(std::size_t(to->currentIndex()-1)),active.locator);
+        const auto& account=*selected;
         auto parsed=run(parent,FilterUI::tr("ルールを解析しています…"),[&,codec=encoding->currentIndex()?encoding->currentText():QString()](Job& job){
             auto out=parse(src.bytes,account.folders().keys(),codec);
             if(job.cancel)out.rules={};

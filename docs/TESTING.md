@@ -104,3 +104,44 @@ Flatpakの許可入力27ファイルについて階層・ソースとのバイ�
 安全性を弱めて成功にせず、既存の厳格JSON・権限・所有・リンク・版照合とロック順を維持しました。表示文言4件は英語・簡体字中国語も更新しました。今回の許可入力は引き続き27ファイルで、新規テスト用ヘッダーは製品入力へ含めません。`bash -n`、新規入力先への`--prepare-input`、階層と元ソースのバイト一致、入力だけからのRelease/BUILD_TESTING=OFFビルド、日英中の自己試験3/3が成功しました。実Flatpakの実行・導入は行っていません。
 
 A01・A02・A09・S08は上記の範囲だけの部分確認で、全受入完了ではありません。新規草稿方式の切替・併読などは作業008、通信設定以降は作業004以降に残します。GitHub Actions、実Flatpak、KDE/Wayland実画面、実容量不足、実電源断は未実施です。画面確認はoffscreenであり実画面の合格とは扱いません。
+
+## 作業003 再レビューR1～R6・FD消費
+
+2026年12月27日。今回の基点は `426f09bfb8514f7618eaf4e04b2ed54f80e64448`（親 `61d8a6286e9907017d82cc1dc5d6fdc753017179`）です。前節の①～⑥とは別の修正記録です。対象版0.3.1、必須CTest14件、既存の判定・タイムアウトを維持しています。合成データ、一時HOME・全XDG・TMPDIR・到達しないセッションバス、offscreen、C.UTF-8を使用しました。
+
+| 指摘・設計条件 | 修正前の今回実測 | 修正後の実装・試験と結果 |
+|---|---|---|
+| R1、§04～05・16・18・23 | legacy／managed×呼出し前／after-lockの4条件すべてで誤保存。不変0/4 | Selectionが実草稿先のFDを固定し、createDraftも同FDを使用。account_write_review.hppのselectedDraftDirectoryExchangeは4/4拒否・交換後のファイル内容不変4/4。missingLegacyDraftDirectoryは未作成から正常2通、競合3条件拒否、managedの未完成先を補修しないことを確認 |
+| R2、§05・10～11 | M内改名の再作成あり／なしでretainedへ各1通誤保存。M外の既存条件は成功 | bindingの全実体と全候補を照合。registry_review_cases.hppのisolatedChangedLegacyでM内外×再作成有無×同locator／再生成4巡を実施。旧実体・交換先の保存0、正常第三保存先へ計16通、元メール・旧Kのルール／状態／履歴・manifest・binding不変 |
+| R3、§04～05・11・17・25 | after-manifest中断後、A／元候補tokenの両方でbefore-lock交換先をbindingへ採用、誤binding計2 | 入口で確認した実体とFDを保持し、ロック後の実体で期待値を更新しない。interruptedLegacyRecoveryTargetの両経路でReconfirm、誤binding0・accounts追加0。元実体の明示再確認で同I/P/A・行数1・revision1を維持して復旧 |
+| R4、§05・11・16・25 | 当初8交換条件中7条件で別Iを採用しmanifest／accounts／bindingを各1件確定。追加のロック後I書換では旧Iの設定と新Iが混在し、ディレクトリ交換ではmanifestだけ確定 | 親・stagingの元FDと発行Iを処理末尾まで保持。installationPublicationIdentityのafter-rename／before-publish／after-publish／before-publish-sync／writing-manifest×ディレクトリ交換／I書換の10条件すべてで後続確定0。公開後はUncertain。installationParentSyncFailure、既存の公開競合・I欠落拒否も成功 |
+| R5、§04～05・18 | 実再読込ボタンで1回目は作成禁止、2回目は自動選択・作成可能 | Initial／Selected／AwaitSelectionを分離。Window::checkでF5のAction発火も確認し、ボタン・混在を含む13回×2巡、空一覧・読込失敗からの復帰・自動currentItemChangedを検証。内部状態と視覚選択とも解除状態を維持し、実マウス／キー選択後にだけ復帰。日英中成功 |
+| R6、§16・18・25 | モーダル草稿画面内の再確認・結果確認操作0件 | 実際の再確認ボタン→対象変更の案内→Yes→本人の保存、結果確認ボタン、取消をWindow::checkで日英中実行。差出人・宛先・件名・本文・添付選択を保持。確定前拒否後の取消は追加0、再保存1、保存済み確認は各操作最終1、確認不能時も入力保持・再保存停止。draftResultConfirmationは確定後bad_alloc、欠損／内容変更／別inode同bytes／草稿交換の4拒否、確定前の未保存判定を確認 |
+| FD、§04～05・16・18・23・25 | ウォームアップ後soft64では通常25/40・誤隔離15・保存0/2・移行画面構築不可。soft256では通常40・移行40・保存2/2 | main／filteruiはAccountReferenceの値を保持。選択・操作対象だけFD付きAccountを持ち、再構築と全書込検査を維持。forListingは列挙済Mailboxからの重複resolveを省くが、folders／reference／writableの検査は維持。lightweightReferencesで列挙後交換も拒否 |
+
+R1の4条件はlegacy呼出し前、legacy after-lock、managed呼出し前、managed after-lockです。元と交換先の実体・ファイル内容を故意の交換後の状態と比較し、アプリによるEML追加・変更0を検査しました。既存のbefore-rename交換、親・管理領域交換、15通りのロック中交換もaccount_write_review::run経由で維持しています。
+
+R2～R4・Resourceと追加の初回managed防御の独立プローブは19/19成功です。registry_review_cases::runAllからaccount_storeへ接続しています。newManagedInjectedAreaIsProtectedは、新managedの初回登録のafter-manifestでA/draftsを先回り生成した1条件を拒否し、注入データ不変・後続設定0を確認しました。既存プロファイルへのmanaged追加時に外部が領域を先回り生成する派生条件は未検証で、今回の追加防御の保証範囲に含めません。
+
+FD試験は既存のui_ja自己試験がQApplication生成前に独立子プロセスを起動し、soft上限64／256の実効値、child hardとparent soft/hard不変を確認します。通常の起動・システム上限は変更しません。最終Debugの標準CTest（0002）の詳細ログで次を実測しました。
+
+| soft上限 | 通常候補 | 実移行画面候補 | 誤隔離 | 先頭・末尾の保存／読戻し | 他の保存先 | 10巡のFD開始→終了 | 最大観測 |
+|---|---|---|---|---|---|---|---|
+| 64 | 40 | 40 | 0 | 2/2 | 38件、内容・実体・管理領域不変 | 19→19 | 21 |
+| 256 | 40 | 40 | 0 | 2/2 | 38件、内容・実体・管理領域不変 | 19→19 | 21 |
+
+同じ測定方法で更新・選択切替・草稿と実移行画面の取消を10巡しました。値は/proc/self/fdの件数で、計測用FDも毎回含めた観測値です。直接の隔離UI起動では両上限18→18・最大20でした。別の起動方法の数値を混ぜず、同じ経路の前後差0を判定します。低上限でも一覧後の交換拒否、R1、R2の旧実体と交換先の隔離、R5の待機を確認。R2注入後は正当な39候補だけを表示・移行候補とし、異常2件を除外し、正常第三先の保存と台帳不変を確認しました。transientDescriptorExhaustionとUI内の意図的EMFILEではResource分類・原因表示・解放後の同候補／正常選択復帰も成功しました。
+
+修正前のcold起動ではsoft64で26/40・誤隔離14・保存0、続く移行画面構築でGWakeupのEMFILE異常終了も観測しました。上表の修正前25/15はQt移行画面ウォームアップ後の別測定です。前回報告の28/12を今回値として転記していません。
+
+| 呼出し元umask | 基点の標準CTest | 最終修正後の標準CTest | 最終XMLの実CI checker | filestore単体 |
+|---|---|---|---|---|
+| 0077 | 14/14成功 | 14/14成功 | exit 0 | 3/3成功 |
+| 0022 | 14/14成功 | 14/14成功 | exit 0 | 3/3成功 |
+| 0002 | 14/14成功 | 14/14成功 | exit 0 | 3/3成功 |
+
+最終のcmake設定・ビルドは成功。日本語UIの時間は順に12.1791／12.1852／12.1794秒で、既存20秒制限内です。英中も各成功。検証中に視覚選択解除を補強したため、補強後の同一Debugで3条件をすべて再実行した結果を上表へ記載しています。CIのPythonをそのまま抽出して各XMLに実行し、元を変えないXMLコピーの欠落・重複・notrun・skipped・failure・error・XML不備は各exit 1、追加成功はexit 0でした。CI定義、必須14名、linux-debugの権限・起動条件は変更していません。
+
+配布入力は増減なしの27ファイルです。bash構文、新規先へのprepare-input、許可リスト・階層・元ソースとのバイト一致・余分なファイル0を確認し、その入力だけからRelease／BUILD_TESTING=OFFを設定・ビルドしました。test_*実行ファイルの混入はなく、日本語・英語・簡体字中国語の自己試験3/3が成功しました。新規製品ファイルはありません。翻訳は英中各279件、未完了0です。
+
+GitHub Actions、実Flatpak実行・導入、KDE／Wayland実画面、Qt 6.4実機、実ディスク満杯・実電源断は未実施です。ホストのRelease・offscreen・障害注入の結果と区別します。実メール・実設定・認証情報・保管庫・外部通信は使用していません。A01・A02・A09・S08は今回の合成条件の部分確認で、v0.4.0全体の合格ではありません。作業004には進んでいません。

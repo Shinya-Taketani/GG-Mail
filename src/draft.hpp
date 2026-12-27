@@ -17,6 +17,10 @@
 #include <unistd.h>
 
 namespace mail {
+class DraftResourceUnavailable : public std::runtime_error {
+public:
+    DraftResourceUnavailable():std::runtime_error("draft resources unavailable") {}
+};
 namespace draft_detail {
 using View = std::string_view;
 using std::string;
@@ -31,7 +35,10 @@ inline void require(bool ok) {
 
 struct Fd {
     int value;
-    explicit Fd(int fd) : value(fd) { require(fd >= 0); }
+    explicit Fd(int fd) : value(fd) {
+        if(fd<0&&(errno==EMFILE||errno==ENFILE))throw DraftResourceUnavailable();
+        require(fd >= 0);
+    }
     Fd(const Fd&) = delete;
     Fd& operator=(const Fd&) = delete;
     ~Fd() { if (value >= 0) ::close(value); }
@@ -327,21 +334,34 @@ class DraftSaveUncertain : public std::runtime_error {
 public:
     DraftSaveUncertain():std::runtime_error("draft save result requires confirmation") {}
 };
+// Internal evidence for the caller's in-memory receipt. It is never serialized
+// as settings or emitted in diagnostics, and does not retain a descriptor.
+struct DraftSaveRecord {
+    std::string name,bytes;
+    dev_t device{};
+    ino_t inode{};
+    bool created=false,renamed=false;
+};
 
 // The caller owns and validates this descriptor. Never reopen its display path.
 inline fs::path saveDraftAt(int directoryFd,const fs::path& folder,const Message& m,
-                           const std::function<void(const char*)>& validate={}) {
+                           const std::function<void(const char*)>& validate={},
+                           DraftSaveRecord* record=nullptr) {
     using namespace draft_detail;
     const auto id = identifier();
     const auto bytes = serialize(m, id);
     const auto name = "draft-" + id + ".eml";
     const auto temp = "." + name + ".tmp";
-    const auto result = folder / name;
+    auto result = folder / name;
+    if(record){*record={};record->name=name;record->bytes=bytes;}
     auto point=[&](const char* stage){if(validate)validate(stage);};
     point("before-write");
     Fd fd(::openat(directoryFd, temp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600));
     bool renamed=false;
     try {
+        if(record){struct stat created{};require(!::fstat(fd.value,&created));
+            record->device=created.st_dev;record->inode=created.st_ino;record->created=true;}
+        point("after-temp-open");
         require(::fchmod(fd.value, 0600) == 0);
         std::size_t pos = 0;
         while (pos < bytes.size()) {
@@ -354,6 +374,7 @@ inline fs::path saveDraftAt(int directoryFd,const fs::path& folder,const Message
         point("before-rename");
         require(::renameat2(directoryFd, temp.c_str(), directoryFd, name.c_str(), RENAME_NOREPLACE) == 0);
         renamed=true;
+        if(record)record->renamed=true;
         point("after-rename");
         if(::fsync(directoryFd))throw DraftSaveUncertain();
     } catch (...) {

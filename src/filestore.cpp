@@ -20,23 +20,54 @@ QString hash(QByteArrayView b) {
 QString pathString(const fs::path& p){return QString::fromStdString(p.native());}
 QString key(const Obj& doc){return hash(QJsonDocument(doc).toJson(QJsonDocument::Compact));}
 
+bool AccountReference::operator==(const AccountReference& other) const {
+    const auto& a=storage;const auto& b=other.storage;
+    return root==other.root&&rootIdentity==other.rootIdentity&&legacyIdentity==other.legacyIdentity&&
+        baseIdentity==other.baseIdentity&&draftIdentity==other.draftIdentity&&
+        a.token==b.token&&a.profileId==b.profileId&&a.accountId==b.accountId&&a.owner==b.owner&&
+        a.legacyName==b.legacyName&&a.account==b.account&&a.base==b.base&&a.drafts==b.drafts&&
+        a.registered==b.registered;
+}
 struct Account::Selection {
     registry::io::Directory root;
-    std::unique_ptr<registry::io::Directory> legacy;
-    std::unique_ptr<registry::io::Directory> sidecars;
+    std::unique_ptr<registry::io::Directory> legacy,sidecars,drafts;
     mutable std::mutex mutex;
     Selection(const fs::path& rootPath,const registry::Mailbox& storage):root(rootPath) {
         if(!storage.managed())legacy=std::make_unique<registry::io::Directory>(storage.account);
         if(fs::symlink_status(storage.base).type()!=fs::file_type::not_found)
             sidecars=std::make_unique<registry::io::Directory>(storage.base,false,true);
+        if(storage.managed())drafts=std::make_unique<registry::io::Directory>(storage.drafts,false,true);
+        else {
+            struct stat named{};
+            if(!::fstatat(legacy->fd(),"草稿",&named,AT_SYMLINK_NOFOLLOW))
+                drafts=std::make_unique<registry::io::Directory>(storage.account/"草稿");
+            else registry::require(errno==ENOENT,registry::Code::Permission);
+        }
     }
     void check() const {
         std::lock_guard guard(mutex);root.check();if(legacy)legacy->check();if(sidecars)sidecars->check();
+        if(drafts)drafts->check();
+        else if(legacy) {
+            struct stat named{};
+            const auto found=::fstatat(legacy->fd(),"草稿",&named,AT_SYMLINK_NOFOLLOW);
+            registry::require(found&&errno==ENOENT,registry::Code::Reconfirm);
+        }
     }
     void bindBase(const registry::io::Directory& base) {
         std::lock_guard guard(mutex);
         if(!sidecars)sidecars=std::make_unique<registry::io::Directory>(base.path(),false,true);
         sidecars->check();registry::require(sidecars->identity()==base.identity(),registry::Code::Reconfirm);
+    }
+    void bindDrafts(registry::io::Directory directory) {
+        std::lock_guard guard(mutex);
+        registry::require(!drafts,registry::Code::Conflict);directory.check();
+        drafts=std::make_unique<registry::io::Directory>(std::move(directory));
+    }
+    AccountReference reference(const registry::Mailbox& storage) const {
+        std::lock_guard guard(mutex);
+        return {storage,root.path(),root.identity(),legacy?std::optional(legacy->identity()):std::nullopt,
+            sidecars?std::optional(sidecars->identity()):std::nullopt,
+            drafts?std::optional(drafts->identity()):std::nullopt};
     }
 };
 struct AccountLock {
@@ -60,6 +91,40 @@ struct AccountLock {
         profile.check();base.check();
     }
     int legacyFd() const {return account.selection_->legacy->fd();}
+    int draftFd() const {return account.selection_->drafts->fd();}
+    bool hasDrafts() const {return bool(account.selection_->drafts);}
+    void createLegacyDrafts() const {
+        registry::require(!account.storage.managed()&&!hasDrafts(),registry::Code::Reconfirm);
+        check("before-draft-directory");
+        // Keep our newly created inode pinned before publishing the conventional
+        // name. An EEXIST race never adopts another creator's directory.
+        const auto temporary=".drafts-"+registry::newId().toStdString()+".tmp";
+        auto staged=account.selection_->legacy->exclusiveChild(temporary);
+        const auto expected=staged.identity();bool published=false;
+        try {
+            check("before-draft-publish");staged.check();
+            registry::require(!::renameat2(legacyFd(),temporary.c_str(),legacyFd(),"草稿",RENAME_NOREPLACE),registry::Code::Reconfirm);
+            published=true;
+            auto named=account.selection_->legacy->child("草稿");
+            registry::require(named.identity()==expected,registry::Code::Uncertain);
+            account.selection_->bindDrafts(std::move(named));
+            registry::require(!::fsync(legacyFd()),registry::Code::Uncertain);
+        }catch(...) {
+            if(published)throw registry::Error(registry::Code::Uncertain);
+            // Remove only this operation's empty, still-pinned temporary inode.
+            try{staged.check();if(!::unlinkat(legacyFd(),temporary.c_str(),AT_REMOVEDIR))::fsync(legacyFd());}catch(...){}
+            throw;
+        }
+    }
+};
+struct DraftReceipt::State {
+    AccountReference target;
+    fs::path folder;
+    std::string name;
+    QByteArray digest;
+    std::size_t size=0;
+    registry::Identity fileIdentity;
+    bool renamed=false;
 };
 
 namespace {
@@ -93,7 +158,7 @@ void publish(const registry::io::Directory& parent,const std::string& name,const
         return status;
     };
     const auto before=existing();
-    Fd fd(::openat(parent.fd(),temp.c_str(),O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600));
+    Fd fd(registry::io::checkedDescriptor(::openat(parent.fd(),temp.c_str(),O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600)));
     ensure(fd.value>=0);
     bool renamed=false;
     try {
@@ -156,45 +221,111 @@ Account::Account(const fs::path& a,std::shared_ptr<registry::StorageLocator> l,r
     selection_->check();
     registry::require(locator->resolve(a).token==storage.token,registry::Code::Reconfirm);
 }
+Account::Account(const AccountReference& expected,std::shared_ptr<registry::StorageLocator> l,
+                 registry::Checkpoint checkpoint)
+    :Account(expected.storage.account,std::move(l),std::move(checkpoint)) {
+    registry::require(reference()==expected,registry::Code::Reconfirm);
+}
+Account::Account(const registry::Mailbox& listed,std::shared_ptr<registry::StorageLocator> l,Listed)
+    :account(listed.account),base(listed.base),locator(std::move(l)),storage(listed) {
+    registry::require(locator&&!storage.needsReview&&account.parent_path()==locator->root(),registry::Code::Reconfirm);
+    const auto accounts=locator->root()/".ggmail/profiles/default/accounts";
+    if(storage.legacyName) {
+        const auto& name=*storage.legacyName;
+        registry::require(mail::native_detail::safePart(name)&&account.filename()==fs::path(name),registry::Code::Reconfirm);
+        registry::require(base==accounts/str(hash(QByteArrayView(name.data(),qsizetype(name.size())))),registry::Code::Reconfirm);
+    }else registry::require(registry::uuid4(storage.accountId)&&account.filename()==fs::path(str(storage.accountId))&&
+        base==accounts/str(storage.accountId),registry::Code::Reconfirm);
+    registry::require(storage.registered?registry::uuid4(storage.accountId)&&storage.drafts==accounts/str(storage.accountId)/"drafts":
+        storage.accountId.isEmpty()&&storage.drafts.empty(),registry::Code::Reconfirm);
+    selection_=std::make_shared<Selection>(locator->root(),storage);selection_->check();
+}
+Account Account::forListing(const registry::Mailbox& listed,std::shared_ptr<registry::StorageLocator> locator) {
+    return Account(listed,std::move(locator),Listed{});
+}
+AccountReference Account::reference() const {
+    registry::require(sameTarget(),registry::Code::Reconfirm);
+    return selection_->reference(storage);
+}
 bool Account::sameTarget() const {
     try {
         selection_->check();const auto current=locator->resolve(account);
         return !current.needsReview&&current.token==storage.token&&current.profileId==storage.profileId&&
                current.accountId==storage.accountId&&current.base==base;
-    }catch(const registry::Error&){return false;}
+    }catch(const registry::Error& error){if(error.code==registry::Code::Resource)throw;return false;}
 }
 bool Account::writable() const {
-    try{return sameTarget()&&locator->resolve(account).writable;}catch(const registry::Error&){return false;}
+    try{return sameTarget()&&locator->resolve(account).writable;}
+    catch(const registry::Error& error){if(error.code==registry::Code::Resource)throw;return false;}
 }
 fs::path Account::source(const QString& relative) const {
     ensure(safeRelative(relative));
     if(storage.managed()&&relative.startsWith("草稿/"))return storage.drafts/str(relative.sliced(3));
     return account/str(relative);
 }
-fs::path Account::createDraft(const mail::Message& message) const {
+fs::path Account::createDraft(const mail::Message& message,DraftReceipt* receipt) const {
+    if(receipt)receipt->state_.reset();
     AccountLock lock(*this);
-    if(storage.managed()) {
-        auto drafts=lock.base.child("drafts",true);
-        try{return mail::saveDraftAt(drafts.fd(),storage.drafts,message,[&](const char* stage){lock.check(stage);drafts.check();});}
-        catch(const mail::DraftSaveUncertain&){throw registry::Error(registry::Code::Uncertain);}
-    }
-    // Keep the legacy draft format and location until task 008. The account
-    // descriptor is the selected entity, even when its displayed name changes.
-    lock.check("before-draft-directory");
-    if(!::mkdirat(lock.legacyFd(),"草稿",0700))registry::require(!::fsync(lock.legacyFd()),registry::Code::Uncertain);
-    else registry::require(errno==EEXIST,registry::Code::Permission);
-    Fd drafts(::openat(lock.legacyFd(),"草稿",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
-    struct stat selected{};
-    registry::require(!::fstat(drafts.value,&selected)&&S_ISDIR(selected.st_mode)&&selected.st_uid==::geteuid()&&!(selected.st_mode&0022),registry::Code::Permission);
-    auto validate=[&](const char* stage){
-        lock.check(stage);struct stat current{};
-        registry::require(!::fstatat(lock.legacyFd(),"草稿",&current,AT_SYMLINK_NOFOLLOW)&&
-            S_ISDIR(current.st_mode)&&current.st_dev==selected.st_dev&&current.st_ino==selected.st_ino&&
-            current.st_uid==::geteuid()&&!(current.st_mode&0022),registry::Code::Reconfirm);
+    if(!lock.hasDrafts())lock.createLegacyDrafts();
+    const auto folder=storage.managed()?storage.drafts:account/"草稿";
+    const auto target=reference();
+    mail::DraftSaveRecord record;
+    auto prepareEvidence=[&] {
+        if(!receipt||!record.created)return;
+        auto state=std::make_shared<DraftReceipt::State>();state->target=target;state->folder=folder;
+        state->name=record.name;state->size=record.bytes.size();state->renamed=record.renamed;
+        state->digest=QCryptographicHash::hash(QByteArrayView(record.bytes.data(),qsizetype(record.bytes.size())),QCryptographicHash::Sha256);
+        state->fileIdentity={QString::number(qulonglong(record.device)),QString::number(qulonglong(record.inode))};
+        receipt->state_=std::move(state);
     };
-    try{return mail::saveDraftAt(drafts.value,account/"草稿",message,validate);}
-    catch(const mail::DraftSaveUncertain&){throw registry::Error(registry::Code::Uncertain);}
+    // All receipt allocations occur before the first byte is written. After
+    // rename, preserving the result needs only a non-allocating flag update.
+    auto completed=[&] {if(receipt&&receipt->state_)receipt->state_->renamed=record.renamed;};
+    try {
+        auto saved=mail::saveDraftAt(lock.draftFd(),folder,message,[&](const char* stage){
+            if(std::string_view(stage)=="after-temp-open")prepareEvidence();
+            lock.check(stage);
+        },receipt?&record:nullptr);
+        completed();return saved;
+    }catch(const mail::DraftSaveUncertain&){completed();throw registry::Error(registry::Code::Uncertain);}
+    catch(const mail::DraftResourceUnavailable&){completed();throw registry::Error(registry::Code::Resource);}
+    catch(...){completed();if(record.renamed)throw registry::Error(registry::Code::Uncertain);throw;}
 }
+std::optional<fs::path> Account::confirmDraft(const DraftReceipt& receipt) const {
+    registry::require(receipt.available(),registry::Code::Uncertain);
+    const auto& proof=*receipt.state_;
+    registry::require(reference()==proof.target&&writable(),registry::Code::Reconfirm);
+    registry::require(selection_->drafts&&selection_->drafts->path()==proof.folder,registry::Code::Reconfirm);
+    auto& drafts=*selection_->drafts;drafts.check();
+    struct stat named{};
+    if(::fstatat(drafts.fd(),proof.name.c_str(),&named,AT_SYMLINK_NOFOLLOW)) {
+        registry::require(errno==ENOENT,registry::Code::Permission);
+        registry::require(!proof.renamed,registry::Code::Uncertain);
+        return {};
+    }
+    registry::require(proof.renamed,registry::Code::Uncertain);
+    const registry::Identity identity{QString::number(qulonglong(named.st_dev)),QString::number(qulonglong(named.st_ino))};
+    registry::require(identity==proof.fileIdentity&&S_ISREG(named.st_mode)&&named.st_uid==::geteuid()&&
+        named.st_nlink==1&&!(named.st_mode&0077)&&named.st_size>=0&&std::size_t(named.st_size)==proof.size,registry::Code::Uncertain);
+    Fd file(registry::io::checkedDescriptor(::openat(drafts.fd(),proof.name.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK)));
+    struct stat opened{};registry::require(!::fstat(file.value,&opened)&&opened.st_dev==named.st_dev&&opened.st_ino==named.st_ino,registry::Code::Uncertain);
+    QCryptographicHash digest(QCryptographicHash::Sha256);std::size_t size=0;char buffer[32768];
+    for(;;){auto n=::read(file.value,buffer,sizeof buffer);if(n<0&&errno==EINTR)continue;
+        registry::require(n>=0,registry::Code::Io);if(!n)break;size+=std::size_t(n);
+        registry::require(size<=proof.size,registry::Code::Uncertain);digest.addData(QByteArrayView(buffer,n));}
+    struct stat after{};registry::require(!::fstat(file.value,&after)&&opened.st_size==after.st_size&&
+        opened.st_mtim.tv_sec==after.st_mtim.tv_sec&&opened.st_mtim.tv_nsec==after.st_mtim.tv_nsec&&
+        opened.st_ctim.tv_sec==after.st_ctim.tv_sec&&opened.st_ctim.tv_nsec==after.st_ctim.tv_nsec&&
+        after.st_nlink==1&&!(after.st_mode&0077)&&size==proof.size&&digest.result()==proof.digest,registry::Code::Uncertain);
+    drafts.check();registry::require(reference()==proof.target,registry::Code::Reconfirm);
+    registry::require(!::fsync(file.value)&&!::fsync(drafts.fd()),registry::Code::Uncertain);
+    struct stat finalName{};
+    registry::require(!::fstatat(drafts.fd(),proof.name.c_str(),&finalName,AT_SYMLINK_NOFOLLOW)&&
+        finalName.st_dev==opened.st_dev&&finalName.st_ino==opened.st_ino&&finalName.st_nlink==1&&
+        finalName.st_uid==::geteuid()&&!(finalName.st_mode&0077)&&S_ISREG(finalName.st_mode),registry::Code::Uncertain);
+    return proof.folder/proof.name;
+}
+
 Obj Account::book(QString id) const {
     registry::require(sameTarget(),registry::Code::Reconfirm);
     if(id.isEmpty()){

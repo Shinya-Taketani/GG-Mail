@@ -3,6 +3,8 @@
 #include <memory>
 
 namespace gg::registry::io {
+// Resource exhaustion is transient, not evidence of an unsafe mailbox.
+int checkedDescriptor(int descriptor);
 // All names are single components. Descriptors pin every traversed directory.
 class Directory {
     int fd_=-1;
@@ -23,7 +25,7 @@ public:
     void check() const;
     Directory child(const std::string&,bool create=false) const;
     Directory exclusiveChild(const std::string&) const;
-    void publishChild(const std::string& temporary,const std::string& finalName,
+    void publishChild(const Directory& staged,const std::string& finalName,
                       const Checkpoint& checkpoint={}) const;
     std::optional<QByteArray> read(const std::string&) const;
     void write(const std::string&, const QJsonObject&, const std::optional<QByteArray>& expected,

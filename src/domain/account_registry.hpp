@@ -8,7 +8,7 @@
 
 namespace gg::registry {
 namespace fs = std::filesystem;
-enum class Code { Invalid, Permission, Conflict, Reconfirm, Busy, Interrupted, Io, Uncertain };
+enum class Code { Invalid, Permission, Conflict, Reconfirm, Busy, Interrupted, Io, Uncertain, Resource };
 class Error : public std::runtime_error {
 public:
     Code code;

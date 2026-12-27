@@ -41,22 +41,51 @@ struct Preview {
 };
 struct Result { int committed=0; bool cancelled=false; };
 
+// Listing entries carry identities, never directory descriptors. Opening an
+// entry revalidates all of them before an editor or worker owns an Account.
+struct AccountReference {
+    registry::Mailbox storage;
+    fs::path root;
+    registry::Identity rootIdentity;
+    std::optional<registry::Identity> legacyIdentity,baseIdentity,draftIdentity;
+    bool operator==(const AccountReference&) const;
+};
+class DraftReceipt {
+    struct State;
+    std::shared_ptr<State> state_;
+    friend class Account;
+public:
+    bool available() const {return bool(state_);}
+    explicit operator bool() const {return available();}
+};
+
 // Per-account, database-free sidecars. Reading or simulating never initializes storage.
 class Account {
     struct Selection;
+    struct Listed {};
     std::shared_ptr<Selection> selection_;
     registry::Checkpoint checkpoint_;
     bool sameTarget() const;
     friend struct AccountLock;
+    Account(const registry::Mailbox&,std::shared_ptr<registry::StorageLocator>,Listed);
 public:
     fs::path account,base;
     std::shared_ptr<registry::StorageLocator> locator;
     registry::Mailbox storage;
     explicit Account(const fs::path& account,std::shared_ptr<registry::StorageLocator> locator={},
                      registry::Checkpoint checkpoint={});
+    explicit Account(const AccountReference&,std::shared_ptr<registry::StorageLocator>,
+                     registry::Checkpoint checkpoint={});
+    // Only for a temporary listing row obtained from locator->list(). Reads,
+    // reference capture and every operation still validate the full registry.
+    static Account forListing(const registry::Mailbox&,std::shared_ptr<registry::StorageLocator>);
+    AccountReference reference() const;
     bool writable() const;
     fs::path source(const QString& relative) const;
-    fs::path createDraft(const mail::Message&) const;
+    fs::path createDraft(const mail::Message&,DraftReceipt* receipt=nullptr) const;
+    // A missing file after an observed rename is uncertain, never permission to
+    // retry. Only an operation known not to have renamed may return nullopt.
+    std::optional<fs::path> confirmDraft(const DraftReceipt&) const;
     Obj book(QString version={}) const;
     QStringList history() const;
     void save(Obj book) const;

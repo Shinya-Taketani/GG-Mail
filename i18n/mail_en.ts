@@ -914,6 +914,22 @@
             <translation>Cannot save draft</translation>
         </message>
         <message>
+            <source>保存先が変更された可能性があります。入力内容を保持しています。一覧を再読み込みして保存先を確認してください。</source>
+            <translation>The destination may have changed. Your input is preserved. Reload the list and confirm the destination.</translation>
+        </message>
+        <message>
+            <source>保存結果を確認できません。入力内容を保持しています。重複保存を避けるため、一覧を再読み込みして確認してください。</source>
+            <translation>The save result could not be confirmed. Your input is preserved. Reload the list and check it before saving again to avoid duplicates.</translation>
+        </message>
+        <message>
+            <source>再確認が必要な保存先 %1 件、読込失敗 %2 件</source>
+            <translation>Destinations requiring confirmation: %1; read failures: %2</translation>
+        </message>
+        <message>
+            <source>選択していた保存先が変更されました。一覧で保存先を選び直してください。</source>
+            <translation>The selected destination has changed. Select the destination again in the list.</translation>
+        </message>
+        <message>
             <source>アドレス、本文（1 MiBまで）、添付、フォルダの権限と空き容量を確認してください。</source>
             <translation>Check the addresses, message size (up to 1 MiB), attachment, folder permissions and free space.</translation>
         </message>

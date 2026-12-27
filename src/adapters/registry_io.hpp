@@ -22,6 +22,9 @@ public:
     Identity identity() const;
     void check() const;
     Directory child(const std::string&,bool create=false) const;
+    Directory exclusiveChild(const std::string&) const;
+    void publishChild(const std::string& temporary,const std::string& finalName,
+                      const Checkpoint& checkpoint={}) const;
     std::optional<QByteArray> read(const std::string&) const;
     void write(const std::string&, const QJsonObject&, const std::optional<QByteArray>& expected,
                const Checkpoint& checkpoint={}) const;

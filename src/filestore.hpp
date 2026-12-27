@@ -43,11 +43,17 @@ struct Result { int committed=0; bool cancelled=false; };
 
 // Per-account, database-free sidecars. Reading or simulating never initializes storage.
 class Account {
+    struct Selection;
+    std::shared_ptr<Selection> selection_;
+    registry::Checkpoint checkpoint_;
+    bool sameTarget() const;
+    friend struct AccountLock;
 public:
     fs::path account,base;
     std::shared_ptr<registry::StorageLocator> locator;
     registry::Mailbox storage;
-    explicit Account(const fs::path& account,std::shared_ptr<registry::StorageLocator> locator={});
+    explicit Account(const fs::path& account,std::shared_ptr<registry::StorageLocator> locator={},
+                     registry::Checkpoint checkpoint={});
     bool writable() const;
     fs::path source(const QString& relative) const;
     fs::path createDraft(const mail::Message&) const;

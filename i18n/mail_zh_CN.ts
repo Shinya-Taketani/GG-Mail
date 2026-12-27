@@ -914,6 +914,22 @@
             <translation>无法保存草稿</translation>
         </message>
         <message>
+            <source>保存先が変更された可能性があります。入力内容を保持しています。一覧を再読み込みして保存先を確認してください。</source>
+            <translation>保存位置可能已更改。输入内容已保留。请刷新列表并重新确认保存位置。</translation>
+        </message>
+        <message>
+            <source>保存結果を確認できません。入力内容を保持しています。重複保存を避けるため、一覧を再読み込みして確認してください。</source>
+            <translation>无法确认保存结果。输入内容已保留。为避免重复保存，请刷新列表并检查结果。</translation>
+        </message>
+        <message>
+            <source>再確認が必要な保存先 %1 件、読込失敗 %2 件</source>
+            <translation>需要重新确认的保存位置：%1；读取失败：%2</translation>
+        </message>
+        <message>
+            <source>選択していた保存先が変更されました。一覧で保存先を選び直してください。</source>
+            <translation>所选保存位置已更改。请在列表中重新选择保存位置。</translation>
+        </message>
+        <message>
             <source>アドレス、本文（1 MiBまで）、添付、フォルダの権限と空き容量を確認してください。</source>
             <translation>请检查地址、正文大小（最大 1 MiB）、附件、文件夹权限和可用空间。</translation>
         </message>

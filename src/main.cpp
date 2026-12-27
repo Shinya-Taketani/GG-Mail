@@ -53,6 +53,7 @@ class Window final : public QMainWindow {
     std::shared_ptr<gg::registry::StorageLocator> locator;
     std::function<QDateTime()> now;
     std::vector<mail::Folder> directories;
+    std::map<fs::path,std::shared_ptr<gg::Account>> selections;
     mail::Batch batch;
     QAction *compose = nullptr;
     QMenu *fileMenu = nullptr;
@@ -84,7 +85,7 @@ class Window final : public QMainWindow {
         if(folder<0)return;
         try {
             const auto f=directories.at(folder);
-            gg::Account account(f.account,locator);
+            const auto selected=selections.at(f.account);auto& account=*selected;
             gg::Query query{display(f.path.lexically_relative(f.account))};
             const bool writable=account.writable();
             if(!writable && op!=Operation::Preview) return;
@@ -291,10 +292,10 @@ class Window final : public QMainWindow {
                 folder = item->data(0, Qt::UserRole).toInt();
                 const auto& f=directories.at(folder);
                 int errors=0;
-                gg::Account selected(f.account,locator);
-                records=selected.rows({display(f.path.lexically_relative(f.account))},errors);
+                const auto selected=selections.at(f.account);
+                records=selected->rows({display(f.path.lexically_relative(f.account))},errors);
                 batch.errors=errors;
-                const bool writable = selected.writable();
+                const bool writable = selected->writable();
                 compose->setEnabled(writable);
                 ui.compose->setEnabled(writable);
             } catch (...) { ++batch.errors; }
@@ -304,19 +305,31 @@ class Window final : public QMainWindow {
     void refresh(const fs::path& target = {}, const fs::path& selected = {}) {
         auto chosen = target;
         if (chosen.empty() && folder >= 0) chosen = directories.at(folder).path;
+        std::optional<gg::registry::Mailbox> previousSelection;
+        if(folder>=0) {
+            const auto found=selections.find(directories.at(folder).account);
+            if(found!=selections.end())previousSelection=found->second->storage;
+        }
         QSignalBlocker blocker(ui.folders);
         ui.folders->clear();
         QTreeWidgetItem *first = nullptr, *focus = nullptr;
         std::map<fs::path, QTreeWidgetItem*> nodes;
         directories.clear();
+        selections.clear();
+        int reviewCount=0,failedCount=0;
         for(const auto& box:locator->list()){
             const auto& a=box.account;
-            gg::Account account(a,locator);
-            const auto names=account.folders().keys();
-            for(const auto& top:mail::topNames)
-                for(const auto& name:names)
-                    if(name==text(top)||name.startsWith(text(top)+"/"))
-                        directories.push_back({a,a/name.toStdString()});
+            if(box.needsReview){++reviewCount;continue;}
+            try {
+                auto account=std::make_shared<gg::Account>(a,locator);
+                const auto names=account->folders().keys();
+                selections.emplace(a,std::move(account));
+                for(const auto& top:mail::topNames)
+                    for(const auto& name:names)
+                        if(name==text(top)||name.startsWith(text(top)+"/"))
+                            directories.push_back({a,a/name.toStdString()});
+            }catch(const gg::registry::Error&){++reviewCount;}
+            catch(const std::exception&){++failedCount;}
         }
         for (int i = 0; i < int(directories.size()); ++i) {
             const auto& f = directories[i];
@@ -330,15 +343,21 @@ class Window final : public QMainWindow {
             item->setData(0, Qt::UserRole, i);
             nodes.emplace(f.path, item);
             if (!first) first = item;
-            if (chosen == f.path) focus = item;
+            const auto& current=selections.at(f.account)->storage;
+            const bool sameSelection=!previousSelection||
+                (current.token==previousSelection->token&&current.profileId==previousSelection->profileId&&
+                 current.accountId==previousSelection->accountId);
+            if (chosen == f.path&&sameSelection) focus = item;
         }
-        if (!focus) focus = first;
+        if (!focus&&!previousSelection) focus = first;
         if (focus) {
             ui.folders->setCurrentItem(focus);
             ui.folders->scrollToItem(focus);
-        }
+        }else {ui.folders->clearSelection();ui.folders->setCurrentItem(nullptr);}
         load(focus, selected);
         if (directories.empty()) ui.statusbar->showMessage(tr("表示できるメールフォルダがありません。"));
+        if(reviewCount||failedCount)ui.statusbar->showMessage(tr("再確認が必要な保存先 %1 件、読込失敗 %2 件").arg(reviewCount).arg(failedCount));
+        if(previousSelection&&!focus)ui.statusbar->showMessage(tr("選択していた保存先が変更されました。一覧で保存先を選び直してください。"));
     }
     void reload() {
         try { refresh(); }
@@ -347,6 +366,7 @@ class Window final : public QMainWindow {
     void newDraft() {
         if (folder < 0) return;
         auto account = directories.at(folder).account;
+        const auto selected=selections.at(account);
         QDialog dialog(this);
         dialog.setWindowTitle(tr("新規草稿"));
         dialog.resize(650, 460);
@@ -393,7 +413,14 @@ class Window final : public QMainWindow {
             m.to = to->text().trimmed().toStdString();
             m.body = body->toPlainText().toStdString();
             if (!file.isEmpty()) m.attachments.emplace_back(file.toStdString());
-            try { result = gg::Account(account,locator).createDraft(m); dialog.accept(); }
+            try { result = selected->createDraft(m); dialog.accept(); }
+            catch(const gg::registry::Error& error) {
+                if(error.code==gg::registry::Code::Uncertain)save->setEnabled(false);
+                QMessageBox::warning(&dialog,tr("保存できません"),
+                    error.code==gg::registry::Code::Uncertain?
+                        tr("保存結果を確認できません。入力内容を保持しています。重複保存を避けるため、一覧を再読み込みして確認してください。"):
+                        tr("保存先が変更された可能性があります。入力内容を保持しています。一覧を再読み込みして保存先を確認してください。"));
+            }
             catch (...) {
                 QMessageBox::warning(&dialog, tr("保存できません"),
                     tr("アドレス、本文（1 MiBまで）、添付、フォルダの権限と空き容量を確認してください。"));
@@ -467,6 +494,33 @@ public:
         ui.search->clear();
         if (ui.messages->rowCount() != 1) return false;
         // Only called by --self-test with a disposable, synthetic mailbox.
+        bool retainedInput=false;
+        const auto held=root/"selected-review-held";
+        QTimer::singleShot(0,this,[&] {
+            auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if(!dialog)return;
+            auto *subject=dialog->findChild<QLineEdit*>("draftSubject");
+            auto *body=dialog->findChild<QPlainTextEdit*>("draftBody");
+            auto *save=dialog->findChild<QPushButton*>("draftSave");
+            if(!subject||!body||!save){dialog->reject();return;}
+            subject->setText("Retained synthetic input");body->setPlainText("Keep this input");
+            fs::rename(root/"Local",held);mail::makeFolder(root/"Local");
+            for(const auto& name:mail::topNames)if(name!="User")mail::makeFolder(root/"Local"/name);
+            QTimer::singleShot(0,dialog,[&,dialog,subject,body] {
+                auto *warning=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+                retainedInput=warning&&subject->text()=="Retained synthetic input"&&body->toPlainText()=="Keep this input"&&
+                    mail::children(held/"草稿",false).size()==1&&mail::children(root/"Local/草稿",false).empty();
+                if(warning)warning->accept();
+                dialog->reject();
+            });
+            save->click();
+        });
+        compose->trigger();
+        reload();
+        const bool changedSelectionBlocked=!compose->isEnabled()&&!ui.compose->isEnabled();
+        if(fs::exists(held)) {fs::remove_all(root/"Local");fs::rename(held,root/"Local");}
+        refresh(root/"Local/草稿");
+        if(!retainedInput||!changedSelectionBlocked)return false;
         QTimer::singleShot(0, this, [] {
             auto *dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
             if (!dialog) { QApplication::exit(5); return; }

@@ -79,3 +79,28 @@ A01は空・管理済み・無印非空のサービスと従来UI起動、A02は
 Flatpakの許可入力27ファイルについて階層・ソースとのバイト一致、既存先・リンクの拒否、準備モードのFlatpakコマンド呼出し0回を確認しました。収集入力だけからBUILD_TESTING=OFFのReleaseビルドと日英中の自己試験も成功しました。これはホストでのオフライン検証で、実Flatpak試験ではありません。人工の通常設定領域をinotifyで監視した3言語の自己試験では、open/access/modify/create/delete通知は0件でした。
 
 環境はGCC 15.2.0、CMake/CTest 4.2.3、Qt 6.10.2、変更後のPython試験は3.14.4です。Qt 6.4実機の確認は未実施です。actionlintは未導入のため未実施で、PyYAMLによるYAMLと構造、全runのbash構文、実際のCTest/JUnit処理で代替検査しました。GitHub Actionsは未実施です。検証過程ではファイルシステムrootのUIDが名前空間で異なる環境を確認し、固定したroot FDの所有者を信頼基点にするよう修正しました。合成データの作成条件は指定のumask 077に統一しています。
+
+## 作業003 レビュー修正①～⑥
+
+今回の基準は作業003実装済みの `61d8a6286e9907017d82cc1dc5d6fdc753017179` です。mainとの差分20ファイル全体を今回の修正として扱いません。実データにはアクセスせず、同じDebugビルドに対してHOME・XDG・TMPDIR・セッションバスを毎回隔離し、CTest子プロセスのumaskを変更しました。
+
+| umask | 修正前 | 修正後 | 修正後のCI同一JUnit照合 |
+|---|---|---|---|
+| 0077 | 14/14成功 | 14/14成功 | 成功 |
+| 0022 | 14/14成功 | 14/14成功 | 成功 |
+| 0002 | 13/14成功、filestore失敗 | 14/14成功 | 成功 |
+
+0002の修正前プローブでは実効umask=0002、合成アカウント0775、合成ファイル0664、Account構築時のPermissionを今回実測しました。前回レビュー値の転記ではありません。修正後のfilestore単体も `ctest --preset debug -R '^filestore$' --no-tests=error --output-on-failure` を各条件で新規プロセスから3回ずつ実行し、9/9成功しました。必須CTest名は14件のままです。
+
+| 指摘・設計条件 | 実装 | 実行した回帰試験と結果 |
+|---|---|---|
+| ① §04～05・16・18、A09 | filestore.cpp/hpp、draft.hpp、main.cpp、filterui.cpp | account_write_review.hppのstaleSelectionで修正前のwritable=true・交換先への草稿1件を検出。修正後は通常保存、ロック後/書込前/rename前×草稿/ルール/フォルダ/適用/取消の15交換、legacy/managed基盤交換、草稿フォルダ交換、既存ルール世代衝突を拒否。ui_ja/en/zhのWindow::checkで実保存ボタンの入力保持、旧新草稿不変、同名再読込時の自動選択禁止、復元後の通常1件保存を確認 |
+| ② §05、A01・A09・S08 | account_registry.cpp、main.cpp、filterui.cpp | registry_review_cases.hppのisolatedInvalidCandidate / isolatedChangedLegacyで修正前の全体失敗・正常managedの書込不可を検出。修正後は危険Extra/交換Localを拒否し、正常側の草稿・ルール保存と再読込を確認。共有manifest/bindingと異常先のデータは不変 |
+| ③ §05・11・25、A02・S08 | account_registry.cpp、registry_io.cpp/hpp | initialInstallationBoundaries / registrationWriteBoundaries / initialInstallationPublicationでI初回5境界、登録4ファイル×5境界、X公開3境界を検証。修正前の確定前中断後Reconfirm継続を検出し、修正後は明示再試行・確定済I/P/Aの維持を確認。competingInstallationPublicationは公開競合で他者I不変、missingInstallationIsProtectedは既存Xの空/lockのみ/過去I消失を拒否 |
+| ④ §04～05・11・17、A02 | account_registry.cpp | sameNewCandidateIsConsumed / candidateAfterManifestInterruption / candidateBeforeManifestCanRetry / sameCandidateConcurrentRegistration。修正前の同候補再送による別Aを検出。修正後は同A・行数・revision・管理領域数を維持し、旧版再送はConflict、独立候補のみ追加、確定前再試行と確定後再送を確認 |
+| ⑤ §10・18、A06の前提 | account_registry.cpp | unassignedDraftResolution / legacyAndManagedDraftResolution。修正前のK/drafts・未確定パスを検出。修正後はlegacyのbase=K/owner=元名とdrafts=A/drafts、managedのbase/owner=Aとdrafts=A/drafts、未登録drafts空を登録直後・再起動後に確認。旧履歴・取消の既存試験も維持 |
+| ⑥ §16・23、S08 | test_filestore.cpp | mainがfixture作成前にumask 0077を設定。privateFixtureで生成時0700/0600を照合。permissionIsolationは対象Extraだけ0775にし、異常側の保存拒否・内容/件数/モード不変、正常Localの保存・適用・取消・草稿1件・再読込後の操作を確認 |
+
+安全性を弱めて成功にせず、既存の厳格JSON・権限・所有・リンク・版照合とロック順を維持しました。表示文言4件は英語・簡体字中国語も更新しました。今回の許可入力は引き続き27ファイルで、新規テスト用ヘッダーは製品入力へ含めません。`bash -n`、新規入力先への`--prepare-input`、階層と元ソースのバイト一致、入力だけからのRelease/BUILD_TESTING=OFFビルド、日英中の自己試験3/3が成功しました。実Flatpakの実行・導入は行っていません。
+
+A01・A02・A09・S08は上記の範囲だけの部分確認で、全受入完了ではありません。新規草稿方式の切替・併読などは作業008、通信設定以降は作業004以降に残します。GitHub Actions、実Flatpak、KDE/Wayland実画面、実容量不足、実電源断は未実施です。画面確認はoffscreenであり実画面の合格とは扱いません。

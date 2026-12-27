@@ -2,6 +2,7 @@
 #include <QTemporaryDir>
 #include <sys/file.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <chrono>
 #include <future>
 #include <iostream>
@@ -59,6 +60,17 @@ void fixture(const fs::path& account) {
     writeMock(account/"送信済み/sent.txt",sent);
     fs::create_directories(account/"受信/見積");
     fs::create_directories(account/"受信/控え");
+}
+void privateFixture(const fs::path& account) {
+    auto check=[](const fs::path& path) {
+        struct stat info{};
+        CHECK(!::lstat(path.c_str(),&info));
+        CHECK(info.st_uid==::geteuid());
+        CHECK((S_ISDIR(info.st_mode)&&(info.st_mode&0777)==0700)||
+              (S_ISREG(info.st_mode)&&(info.st_mode&0777)==0600));
+    };
+    check(account);
+    for(const auto& entry:fs::recursive_directory_iterator(account))check(entry.path());
 }
 void verifySource(const Account& a) {
     CHECK(mail::draft_detail::readFile(a.account/"受信/inbox.txt",4096)==first+first+other);
@@ -244,9 +256,68 @@ void boundaries(const Account& a, const fs::path& parent) {
     CHECK(refused([&]{ ro.save(ro.book()); }));
     CHECK(!fs::exists(unmarked/".ggmail"));
 }
+
+// S08: unsafe sibling permissions must remain rejected under every caller umask.
+void permissionIsolation(const fs::path& parent) {
+    const auto root=parent/"permission-isolation";
+    mail::initialize(root);
+    fixture(root/"Local");
+    const auto extra=root/"Extra",sentinel=extra/"untouched.bin";
+    writeMock(sentinel,"permission-sentinel");
+    privateFixture(root/"Local");privateFixture(extra);
+    auto locator=std::make_shared<registry::StorageLocator>(root,parent/"permission-config/gg-mail");
+    Account healthy(root/"Local",locator),unsafe(extra,locator);
+    const auto unsafeBase=unsafe.base;
+    CHECK(!::chmod(extra.c_str(),0775));
+    auto unchanged=[&] {
+        struct stat info{};
+        CHECK(!::stat(extra.c_str(),&info)&&(info.st_mode&0777)==0775);
+        CHECK(mail::draft_detail::readFile(sentinel,4096)=="permission-sentinel");
+        int entries=0;
+        for(const auto& entry:fs::directory_iterator(extra)){CHECK(entry.path()==sentinel);++entries;}
+        CHECK(entries==1&&!fs::exists(unsafeBase));
+    };
+    auto checkList=[&](const std::shared_ptr<registry::StorageLocator>& current) {
+        bool foundHealthy=false,foundUnsafe=false;
+        for(const auto& box:current->list()) {
+            if(box.account==healthy.account){CHECK(box.writable&&!box.needsReview);foundHealthy=true;}
+            if(box.account==extra){CHECK(!box.writable&&box.needsReview);foundUnsafe=true;}
+        }
+        CHECK(foundHealthy&&foundUnsafe);
+    };
+    checkList(locator);
+    CHECK(healthy.writable()&&!unsafe.writable());
+    mail::Message message;message.subject="Synthetic permissions";message.body="Synthetic body";
+    CHECK(refused([&]{unsafe.save(Obj{{"rules",Arr{}}});}));
+    CHECK(refused([&]{unsafe.createDraft(message);}));
+    CHECK(refused([&]{Account reopened(extra,locator);}));
+    unchanged();
+
+    auto book=healthy.book();book["rules"]=Arr{rule()};healthy.save(book);
+    Job job;const auto plan=healthy.trial(inbox,healthy.book(),job);
+    CHECK(plan.matched==2&&healthy.apply(plan,job).committed==2);
+    CHECK(healthy.undo()>0&&load(healthy).size()==3&&
+          load(healthy,"受信/見積").isEmpty()&&load(healthy,"受信/控え").isEmpty());
+    verifySource(healthy);
+    const auto drafts=healthy.account/"草稿";
+    const auto before=mail::children(drafts,false).size();
+    const auto saved=healthy.createDraft(message);
+    CHECK(saved.parent_path()==drafts&&mail::readDraft(saved).body==message.body);
+    CHECK(mail::children(drafts,false).size()==before+1);
+
+    auto reload=std::make_shared<registry::StorageLocator>(root,parent/"permission-config/gg-mail");
+    checkList(reload);
+    Account reopened(healthy.account,reload);CHECK(reopened.writable()&&load(reopened).size()==3);
+    reopened.createFolder("受信/Reloaded");
+    CHECK(reopened.folders().contains("受信/Reloaded"));
+    unchanged();
+}
 } // namespace
 
 int main() {
+    // This executable owns its process mask; fixtures are private at creation.
+    ::umask(0077);
+    const char* stage="fixture";
     try {
         QTemporaryDir temp;
         CHECK(temp.isValid());
@@ -255,16 +326,31 @@ int main() {
         mail::initialize(root);
         fixture(root/"アカウントA");
         fixture(root/"アカウントB");
+        privateFixture(root/"アカウントA");privateFixture(root/"アカウントB");
         Account a(root/"アカウントA"),b(root/"アカウントB");
+        stage="manual";
         manual(a,b);
+        stage="versions";
         versions(a);
+        stage="automatic";
         automatic(a);
+        stage="boundaries";
         boundaries(a,parent);
+        stage="permissionIsolation";
+        permissionIsolation(parent);
+        stage="cancellation";
         cancellation(parent);
         std::cout<<"PASS: staged filtering, durability, rollback, event deduplication, isolation\n";
         return 0;
+    } catch (const registry::Error& ex) {
+        std::cerr<<"FAIL: filestore stage="<<stage<<" registry_code="<<int(ex.code)<<'\n';
+        return 1;
     } catch (const std::exception& ex) {
-        std::cerr << ex.what() << '\n';
+        const std::string message=ex.what();
+        std::cerr<<"FAIL: filestore stage="<<stage<<' ';
+        if(message.starts_with("check failed at line "))std::cerr<<message;
+        else std::cerr<<"exception";
+        std::cerr<<'\n';
         return 1;
     }
 }

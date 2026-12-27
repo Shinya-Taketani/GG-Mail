@@ -121,6 +121,22 @@ Directory Directory::child(const std::string& name,bool create) const {
     Fd next(raw);struct stat s{};require(!::fstat(next.value,&s));directoryMode(s,true,::geteuid());
     Directory out(next.value,path_/name,true);next.value=-1;return out;
 }
+Directory Directory::exclusiveChild(const std::string& name) const {
+    component(name);check();
+    require(!::mkdirat(fd_,name.c_str(),0700),Code::Conflict);
+    require(!::fsync(fd_),Code::Uncertain);
+    return child(name);
+}
+void Directory::publishChild(const std::string& temporary,const std::string& finalName,const Checkpoint& hook) const {
+    component(temporary);component(finalName);auto staged=child(temporary);
+    if(hook)hook("before-publish");check();staged.check();
+    require(!::renameat2(fd_,temporary.c_str(),fd_,finalName.c_str(),RENAME_NOREPLACE),Code::Conflict);
+    try {
+        if(hook)hook("after-publish");
+        if(hook)hook("before-publish-sync");
+        require(!::fsync(fd_),Code::Uncertain);
+    }catch(...){throw Error(Code::Uncertain);}
+}
 std::optional<QByteArray> Directory::read(const std::string& name) const {
     component(name);check();struct stat before{};
     if(::fstatat(fd_,name.c_str(),&before,AT_SYMLINK_NOFOLLOW)){require(errno==ENOENT,Code::Permission);return {};}

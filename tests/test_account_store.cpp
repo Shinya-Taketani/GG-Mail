@@ -1,6 +1,8 @@
 #include "application/storage_locator.hpp"
 #include "adapters/registry_io.hpp"
 #include "filestore.hpp"
+#include "account_write_review.hpp"
+#include "registry_review_cases.hpp"
 #include <QCoreApplication>
 #include <QJsonDocument>
 #include <QTemporaryDir>
@@ -275,7 +277,7 @@ void permissionsLocksAndAtomicity(){
 }
 int main(int argc,char** argv){
     ::umask(0077);QCoreApplication app(argc,argv);
-    try{deterministicRuntime();observationAndCancel();registrationAndManaged();legacyHistoryAndUndo();interruptionRecovery();interruptedManagedAppend();changedEntities();invalidCandidates();strictJsonAndCorruption();schemaFailureMatrix();concurrentRegistration();changedDuringCommit();permissionsLocksAndAtomicity();}
+    try{review_account_write::run();registry_review_cases::runAll();deterministicRuntime();observationAndCancel();registrationAndManaged();legacyHistoryAndUndo();interruptionRecovery();interruptedManagedAppend();changedEntities();invalidCandidates();strictJsonAndCorruption();schemaFailureMatrix();concurrentRegistration();changedDuringCommit();permissionsLocksAndAtomicity();}
     catch(int line){std::cerr<<"account_store failed at line "<<line<<'\n';return 1;}
     catch(const Error& e){std::cerr<<"account_store registry error category "<<int(e.code)<<'\n';return 1;}
     catch(...){std::cerr<<"account_store failed\n";return 1;}

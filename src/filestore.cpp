@@ -6,6 +6,7 @@
 #include <QHash>
 #include <sys/file.h>
 #include <map>
+#include <mutex>
 #include <set>
 namespace gg {
 using mail::ensure;
@@ -19,6 +20,48 @@ QString hash(QByteArrayView b) {
 QString pathString(const fs::path& p){return QString::fromStdString(p.native());}
 QString key(const Obj& doc){return hash(QJsonDocument(doc).toJson(QJsonDocument::Compact));}
 
+struct Account::Selection {
+    registry::io::Directory root;
+    std::unique_ptr<registry::io::Directory> legacy;
+    std::unique_ptr<registry::io::Directory> sidecars;
+    mutable std::mutex mutex;
+    Selection(const fs::path& rootPath,const registry::Mailbox& storage):root(rootPath) {
+        if(!storage.managed())legacy=std::make_unique<registry::io::Directory>(storage.account);
+        if(fs::symlink_status(storage.base).type()!=fs::file_type::not_found)
+            sidecars=std::make_unique<registry::io::Directory>(storage.base,false,true);
+    }
+    void check() const {
+        std::lock_guard guard(mutex);root.check();if(legacy)legacy->check();if(sidecars)sidecars->check();
+    }
+    void bindBase(const registry::io::Directory& base) {
+        std::lock_guard guard(mutex);
+        if(!sidecars)sidecars=std::make_unique<registry::io::Directory>(base.path(),false,true);
+        sidecars->check();registry::require(sidecars->identity()==base.identity(),registry::Code::Reconfirm);
+    }
+};
+struct AccountLock {
+    const Account& account;
+    registry::io::Directory profile;
+    registry::io::WriteLock write;
+    registry::io::Directory base;
+    static registry::io::Directory profileDirectory(const Account& a) {
+        registry::require(a.writable(),registry::Code::Reconfirm);
+        return a.selection_->root.child(".ggmail",true).child("profiles",true).child("default",true);
+    }
+    AccountLock(const Account& a):account(a),profile(profileDirectory(a)),write(profile),
+        base(profile.child("accounts",true).child(a.base.filename().native(),true)) {
+        a.selection_->bindBase(base);
+        registry::require(!::flock(base.fd(),LOCK_EX|LOCK_NB),registry::Code::Busy);
+        check("after-lock");
+    }
+    void check(const char* stage) const {
+        if(account.checkpoint_)account.checkpoint_(stage);
+        registry::require(account.writable(),registry::Code::Reconfirm);
+        profile.check();base.check();
+    }
+    int legacyFd() const {return account.selection_->legacy->fd();}
+};
+
 namespace {
 constexpr std::size_t maxFile=128u*1024*1024;
 std::string str(const QString& s) {return s.toStdString();}
@@ -29,39 +72,6 @@ bool safeRelative(const QString& s) {
     for(const auto& p:parts) if(!mail::native_detail::safePart(str(p))) return false;
     return true;
 }
-void privateDirectories(const fs::path& p){
-    // mkdirat through a pinned parent, with no symlink resolution even on intermediate components.
-    auto parent=p;
-    while (parent.filename()!=".ggmail") {ensure(parent.has_filename());parent=parent.parent_path();}
-    parent=parent.parent_path();
-    Fd dir(directory(parent));
-    for (const auto& part:p.lexically_relative(parent)){
-        ensure(mail::native_detail::safePart(part.native()));
-        if (!::mkdirat(dir.value,part.c_str(),0700)) ensure(!::fsync(dir.value));
-        else ensure(errno==EEXIST);
-        Fd next(::openat(dir.value,part.c_str(),O_NOFOLLOW|O_CLOEXEC|O_DIRECTORY|O_RDONLY));
-        struct stat info{};
-        ensure(!::fstat(next.value,&info) && info.st_uid==::geteuid() && !(info.st_mode&0077));
-        std::swap(dir.value,next.value);
-    }
-}
-struct Lock {
-    registry::io::Directory profile;
-    registry::io::WriteLock write;
-    Fd dir;
-    static registry::io::Directory profileDirectory(const Account& a) {
-        ensure(a.writable());registry::io::Directory root(a.account.parent_path());ensure(a.writable());
-        return root.child(".ggmail",true).child("profiles",true).child("default",true);
-    }
-    static int openAccount(const Account& a,const registry::io::Directory& profile) {
-        ensure(a.writable());
-        auto dir=profile.child("accounts",true).child(a.base.filename().native(),true);
-        return ::dup(dir.fd());
-    }
-    explicit Lock(const Account& a):profile(profileDirectory(a)),write(profile),dir(openAccount(a,profile)) {
-        ensure(!::flock(dir.value,LOCK_EX|LOCK_NB));
-    }
-};
 Obj json(const fs::path& file,bool optional=false) {
     if(optional && fs::symlink_status(file).type()==fs::file_type::not_found) return {};
     const auto content=readFile(file,maxFile);
@@ -69,13 +79,23 @@ Obj json(const fs::path& file,bool optional=false) {
     ensure(doc.isObject() && !doc.object().isEmpty());
     return doc.object();
 }
-void publish(const fs::path& file,const Obj& data) {
+void publish(const registry::io::Directory& parent,const std::string& name,const Obj& data,const AccountLock& lock) {
     auto b=QJsonDocument(data).toJson(QJsonDocument::Compact);
     ensure(b.size()<=qsizetype(maxFile));
-    const auto name=file.filename().native(), temp="."+str(uuid())+".tmp";
-    Fd parent(directory(file.parent_path()));
-    Fd fd(::openat(parent.value,temp.c_str(),O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600));
+    const auto temp="."+str(uuid())+".tmp";
+    lock.check("before-write");parent.check();
+    auto existing=[&]() -> std::optional<struct stat> {
+        struct stat status{};
+        if(::fstatat(parent.fd(),name.c_str(),&status,AT_SYMLINK_NOFOLLOW)) {
+            registry::require(errno==ENOENT,registry::Code::Permission);return {};
+        }
+        registry::require(S_ISREG(status.st_mode)&&status.st_uid==::geteuid()&&status.st_nlink==1&&!(status.st_mode&0077),registry::Code::Permission);
+        return status;
+    };
+    const auto before=existing();
+    Fd fd(::openat(parent.fd(),temp.c_str(),O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600));
     ensure(fd.value>=0);
+    bool renamed=false;
     try {
         ensure(!::fchmod(fd.value,0600));
         qsizetype written=0;
@@ -85,12 +105,23 @@ void publish(const fs::path& file,const Obj& data) {
             ensure(n>0);written+=n;
         }
         ensure(!::fsync(fd.value));
-        ensure(!::renameat(parent.value,temp.c_str(),parent.value,name.c_str()));
+        lock.check("before-rename");parent.check();
+        const auto current=existing();
+        registry::require(bool(before)==bool(current),registry::Code::Conflict);
+        if(before)registry::require(before->st_dev==current->st_dev&&before->st_ino==current->st_ino&&
+            before->st_size==current->st_size&&before->st_mtim.tv_sec==current->st_mtim.tv_sec&&
+            before->st_mtim.tv_nsec==current->st_mtim.tv_nsec&&before->st_ctim.tv_sec==current->st_ctim.tv_sec&&
+            before->st_ctim.tv_nsec==current->st_ctim.tv_nsec,registry::Code::Conflict);
+        if(before)ensure(!::renameat(parent.fd(),temp.c_str(),parent.fd(),name.c_str()));
+        else registry::require(!::renameat2(parent.fd(),temp.c_str(),parent.fd(),name.c_str(),RENAME_NOREPLACE),registry::Code::Conflict);
+        renamed=true;
+        lock.check("after-rename");
+        registry::require(!::fsync(parent.fd()),registry::Code::Uncertain);
     } catch (...) {
-        ::unlinkat(parent.value,temp.c_str(),0);
+        if(renamed)throw registry::Error(registry::Code::Uncertain);
+        ::unlinkat(parent.fd(),temp.c_str(),0);
         throw;
     }
-    ensure(!::fsync(parent.value));
 }
 QString version(const Obj& data) {return data.value("version").toString();}
 bool validId(const QString& s){ return s.size()==36 && QUuid(s).toString(QUuid::WithoutBraces)==s && !QUuid(s).isNull(); }
@@ -116,13 +147,24 @@ Obj targets(const Obj& book,const Obj& folders){
     return bindings;
 }
 }
-Account::Account(const fs::path& a,std::shared_ptr<registry::StorageLocator> l):account(a),locator(std::move(l)) {
+Account::Account(const fs::path& a,std::shared_ptr<registry::StorageLocator> l,registry::Checkpoint checkpoint)
+    :checkpoint_(std::move(checkpoint)),account(a),locator(std::move(l)) {
     if(!locator)locator=std::make_shared<registry::StorageLocator>(a.parent_path());
     storage=locator->resolve(a);base=storage.base;
+    registry::require(!storage.needsReview,registry::Code::Reconfirm);
+    selection_=std::make_shared<Selection>(locator->root(),storage);
+    selection_->check();
+    registry::require(locator->resolve(a).token==storage.token,registry::Code::Reconfirm);
+}
+bool Account::sameTarget() const {
+    try {
+        selection_->check();const auto current=locator->resolve(account);
+        return !current.needsReview&&current.token==storage.token&&current.profileId==storage.profileId&&
+               current.accountId==storage.accountId&&current.base==base;
+    }catch(const registry::Error&){return false;}
 }
 bool Account::writable() const {
-    const auto current=locator->resolve(account);
-    return current.writable&&current.profileId==storage.profileId&&current.accountId==storage.accountId&&current.base==base;
+    try{return sameTarget()&&locator->resolve(account).writable;}catch(const registry::Error&){return false;}
 }
 fs::path Account::source(const QString& relative) const {
     ensure(safeRelative(relative));
@@ -130,11 +172,31 @@ fs::path Account::source(const QString& relative) const {
     return account/str(relative);
 }
 fs::path Account::createDraft(const mail::Message& message) const {
-    Lock lock(*this);
-    if(!storage.managed())return mail::createDraft(account.parent_path(),account,message);
-    privateDirectories(storage.drafts);return mail::saveDraft(storage.drafts,message);
+    AccountLock lock(*this);
+    if(storage.managed()) {
+        auto drafts=lock.base.child("drafts",true);
+        try{return mail::saveDraftAt(drafts.fd(),storage.drafts,message,[&](const char* stage){lock.check(stage);drafts.check();});}
+        catch(const mail::DraftSaveUncertain&){throw registry::Error(registry::Code::Uncertain);}
+    }
+    // Keep the legacy draft format and location until task 008. The account
+    // descriptor is the selected entity, even when its displayed name changes.
+    lock.check("before-draft-directory");
+    if(!::mkdirat(lock.legacyFd(),"草稿",0700))registry::require(!::fsync(lock.legacyFd()),registry::Code::Uncertain);
+    else registry::require(errno==EEXIST,registry::Code::Permission);
+    Fd drafts(::openat(lock.legacyFd(),"草稿",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
+    struct stat selected{};
+    registry::require(!::fstat(drafts.value,&selected)&&S_ISDIR(selected.st_mode)&&selected.st_uid==::geteuid()&&!(selected.st_mode&0022),registry::Code::Permission);
+    auto validate=[&](const char* stage){
+        lock.check(stage);struct stat current{};
+        registry::require(!::fstatat(lock.legacyFd(),"草稿",&current,AT_SYMLINK_NOFOLLOW)&&
+            S_ISDIR(current.st_mode)&&current.st_dev==selected.st_dev&&current.st_ino==selected.st_ino&&
+            current.st_uid==::geteuid()&&!(current.st_mode&0022),registry::Code::Reconfirm);
+    };
+    try{return mail::saveDraftAt(drafts.value,account/"草稿",message,validate);}
+    catch(const mail::DraftSaveUncertain&){throw registry::Error(registry::Code::Uncertain);}
 }
 Obj Account::book(QString id) const {
+    registry::require(sameTarget(),registry::Code::Reconfirm);
     if(id.isEmpty()){
         auto ptr=json(base/"rules/current.json",true);
         if(ptr.isEmpty())return {{"rules",Arr{}},{"autoIn",false},{"autoOut",false}};
@@ -167,7 +229,7 @@ bool pending(const Obj& book){
     return false;
 }
 void Account::save(Obj data) const {
-    Lock lock(*this);
+    AccountLock lock(*this);
     const auto previous=version(book());
     ensure(version(data)==previous && data["rules"].isArray());
     const auto registry=folders();
@@ -187,12 +249,23 @@ void Account::save(Obj data) const {
     data["previous"]=previous;data["version"]=id;
     const auto injected=mail::runtime::injectedTime();
     data["time"]=(injected?QDateTime::fromSecsSinceEpoch(*injected).toUTC():QDateTime::currentDateTimeUtc()).toString(Qt::ISODateWithMs);
-    const auto generation=base/"rules"/str(id);
-    privateDirectories(generation);
-    publish(generation/"rules.json",data);
-    publish(base/"rules/current.json",{{"version",id}});
+    lock.check("before-rules-directory");
+    auto rules=lock.base.child("rules",true);auto generation=rules.exclusiveChild(str(id));
+    try{publish(generation,"rules.json",data,lock);}
+    catch(...) {
+        // Only remove our fresh, still-empty generation. A published file is
+        // retained for explicit inspection after an uncertain outcome.
+        struct stat created{},named{};
+        if(!::fstat(generation.fd(),&created)&&!::fstatat(rules.fd(),str(id).c_str(),&named,AT_SYMLINK_NOFOLLOW)&&
+           S_ISDIR(named.st_mode)&&created.st_dev==named.st_dev&&created.st_ino==named.st_ino&&
+           !::unlinkat(rules.fd(),str(id).c_str(),AT_REMOVEDIR))
+            registry::require(!::fsync(rules.fd()),registry::Code::Uncertain);
+        throw;
+    }
+    publish(rules,"current.json",{{"version",id}},lock);
 }
 Obj Account::folders() const {
+    registry::require(sameTarget(),registry::Code::Reconfirm);
     Obj result;
     std::vector<mail::Folder> all;
     for(const auto& n:mail::topNames){
@@ -212,15 +285,16 @@ Obj Account::folders() const {
     return result;
 }
 void Account::createFolder(QString relative) const {
-    Lock lock(*this);
+    AccountLock lock(*this);
     const auto existing=folders();
     ensure(safeRelative(relative) && relative.contains('/') &&
            existing.contains(relative.section('/',0,-2)) && !existing.contains(relative));
     auto extra=json(base/"folders.json",true);
     extra[relative]=uuid();
-    publish(base/"folders.json",extra);
+    publish(lock.base,"folders.json",extra,lock);
 }
 Obj Account::state() const{
+    registry::require(sameTarget(),registry::Code::Reconfirm);
     auto o=json(base/"state.json",true);
     ensure(o.isEmpty() || (o["format"]==1 && o["items"].isObject() && validId(version(o)) &&
            o["owner"]==pathString(account.filename())));
@@ -331,7 +405,7 @@ Preview Account::trial(const Query& q,const Obj& rules,Job& job,bool automatic) 
 }
 Result Account::apply(const Preview& preview,Job& job) const {
     ensure(!preview.cancelled && (preview.automatic==!preview.event.isEmpty()));
-    Lock lock(*this);
+    AccountLock lock(*this);
     auto prev=state();
     const auto rules=book();
     ensure(preview.rulesVersion==key(rules)&&preview.stateVersion==key(prev));
@@ -377,11 +451,11 @@ Result Account::apply(const Preview& preview,Job& job) const {
     prev["format"]=1;prev["owner"]=pathString(account.filename());prev["version"]=runId;
     prev["items"]=items;
     ensure(key(folders())==preview.registry);
-    publish(base/"state.json",prev);
+    publish(lock.base,"state.json",prev,lock);
     return {committed,job.cancel.load()};
 }
 int Account::undo() const {
-    Lock lock(*this);
+    AccountLock lock(*this);
     auto data=state();
     auto undo=data["undo"].toObject();
     auto items=data["items"].toObject(),after=undo["after"].toObject(),before=undo["before"].toObject();
@@ -392,7 +466,7 @@ int Account::undo() const {
         else items[it.key()]=it.value();
     }
     data.remove("undo");data["items"]=items;data["version"]=uuid();
-    publish(base/"state.json",data);
+    publish(lock.base,"state.json",data,lock);
     return before.size();
 }
 Result Account::onCommit(Event type,const QString& id,const QString& eventId) const {

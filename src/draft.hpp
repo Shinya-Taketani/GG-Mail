@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <ctime>
 #include <fcntl.h>
+#include <functional>
 #include <stdexcept>
 #include <string_view>
 #include <sys/random.h>
@@ -322,15 +323,24 @@ inline Message parse(View data) {
 }
 } // namespace draft_detail
 
-inline fs::path saveDraft(const fs::path& folder, const Message& m) {
+class DraftSaveUncertain : public std::runtime_error {
+public:
+    DraftSaveUncertain():std::runtime_error("draft save result requires confirmation") {}
+};
+
+// The caller owns and validates this descriptor. Never reopen its display path.
+inline fs::path saveDraftAt(int directoryFd,const fs::path& folder,const Message& m,
+                           const std::function<void(const char*)>& validate={}) {
     using namespace draft_detail;
-    Fd dir(directory(folder));
     const auto id = identifier();
     const auto bytes = serialize(m, id);
     const auto name = "draft-" + id + ".eml";
     const auto temp = "." + name + ".tmp";
     const auto result = folder / name;
-    Fd fd(::openat(dir.value, temp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600));
+    auto point=[&](const char* stage){if(validate)validate(stage);};
+    point("before-write");
+    Fd fd(::openat(directoryFd, temp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600));
+    bool renamed=false;
     try {
         require(::fchmod(fd.value, 0600) == 0);
         std::size_t pos = 0;
@@ -341,15 +351,22 @@ inline fs::path saveDraft(const fs::path& folder, const Message& m) {
             pos += static_cast<std::size_t>(n);
         }
         require(::fsync(fd.value) == 0);
-        require(::renameat2(dir.value, temp.c_str(), dir.value, name.c_str(), RENAME_NOREPLACE) == 0);
+        point("before-rename");
+        require(::renameat2(directoryFd, temp.c_str(), directoryFd, name.c_str(), RENAME_NOREPLACE) == 0);
+        renamed=true;
+        point("after-rename");
+        if(::fsync(directoryFd))throw DraftSaveUncertain();
     } catch (...) {
-        ::unlinkat(dir.value, temp.c_str(), 0);
+        if(renamed)throw DraftSaveUncertain();
+        ::unlinkat(directoryFd, temp.c_str(), 0);
         throw;
     }
-    // The final file already exists. A directory sync failure is not a reason
-    // to report a failed save and have the caller create a duplicate draft.
-    (void)::fsync(dir.value);
     return result;
+}
+
+inline fs::path saveDraft(const fs::path& folder, const Message& m) {
+    draft_detail::Fd dir(draft_detail::directory(folder));
+    return saveDraftAt(dir.value,folder,m);
 }
 
 inline Message readDraft(const fs::path& file) {

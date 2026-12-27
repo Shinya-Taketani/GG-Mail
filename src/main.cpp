@@ -50,6 +50,8 @@ class Window final : public QMainWindow {
     Q_OBJECT
     Ui::MainWindow ui;
     fs::path root;
+    std::shared_ptr<gg::registry::StorageLocator> locator;
+    std::function<QDateTime()> now;
     std::vector<mail::Folder> directories;
     mail::Batch batch;
     QAction *compose = nullptr;
@@ -82,9 +84,9 @@ class Window final : public QMainWindow {
         if(folder<0)return;
         try {
             const auto f=directories.at(folder);
-            gg::Account account(f.account);
+            gg::Account account(f.account,locator);
             gg::Query query{display(f.path.lexically_relative(f.account))};
-            const bool writable=mail::managed(root);
+            const bool writable=account.writable();
             if(!writable && op!=Operation::Preview) return;
             if(op==Operation::Import||op==Operation::ImportFolder){
                 QString file=op==Operation::Import?
@@ -208,11 +210,11 @@ class Window final : public QMainWindow {
         mail::ensure(out.open(QIODevice::WriteOnly));
         QByteArray raw=sent?"\f! w:1\r\n":"\f! r:1\r\n";
         raw+="X-TuruKame-Charset: UTF-8\r\nFrom: billing@example.org\r\nReply-To: office@example.org\r\nTo: me@example.org\r\nSubject: ";
-        raw+=tr("請求書のご案内").toUtf8()+"\r\nDate: "+QDateTime::currentDateTime().toString(Qt::RFC2822Date).toUtf8()+
+        raw+=tr("請求書のご案内").toUtf8()+"\r\nDate: "+now().toString(Qt::RFC2822Date).toUtf8()+
              "\r\n\r\n"+tr("デモメールです。実際の送受信は行いません。").toUtf8();
         mail::ensure(out.write(raw)==raw.size()&&out.commit());
         if(!notify)return;
-        gg::Account account(a);
+        gg::Account account(a,locator);
         const auto source=display(folder.filename());
         int errors=0;
         for(const auto& item:account.rows({source},errors)){
@@ -289,9 +291,10 @@ class Window final : public QMainWindow {
                 folder = item->data(0, Qt::UserRole).toInt();
                 const auto& f=directories.at(folder);
                 int errors=0;
-                records=gg::Account(f.account).rows({display(f.path.lexically_relative(f.account))},errors);
+                gg::Account selected(f.account,locator);
+                records=selected.rows({display(f.path.lexically_relative(f.account))},errors);
                 batch.errors=errors;
-                const bool writable = mail::managed(root);
+                const bool writable = selected.writable();
                 compose->setEnabled(writable);
                 ui.compose->setEnabled(writable);
             } catch (...) { ++batch.errors; }
@@ -306,9 +309,9 @@ class Window final : public QMainWindow {
         QTreeWidgetItem *first = nullptr, *focus = nullptr;
         std::map<fs::path, QTreeWidgetItem*> nodes;
         directories.clear();
-        for(const auto& a:mail::children(root,true)){
-            if(a.filename()==".ggmail")continue;
-            gg::Account account(a);
+        for(const auto& box:locator->list()){
+            const auto& a=box.account;
+            gg::Account account(a,locator);
             const auto names=account.folders().keys();
             for(const auto& top:mail::topNames)
                 for(const auto& name:names)
@@ -390,7 +393,7 @@ class Window final : public QMainWindow {
             m.to = to->text().trimmed().toStdString();
             m.body = body->toPlainText().toStdString();
             if (!file.isEmpty()) m.attachments.emplace_back(file.toStdString());
-            try { result = mail::createDraft(root, account, m); dialog.accept(); }
+            try { result = gg::Account(account,locator).createDraft(m); dialog.accept(); }
             catch (...) {
                 QMessageBox::warning(&dialog, tr("保存できません"),
                     tr("アドレス、本文（1 MiBまで）、添付、フォルダの権限と空き容量を確認してください。"));
@@ -403,7 +406,9 @@ class Window final : public QMainWindow {
         }
     }
 public:
-    explicit Window(const fs::path& data, bool sample) : root(data), demo(sample) {
+    explicit Window(const fs::path& data, bool sample,std::shared_ptr<gg::registry::StorageLocator> storage,
+                    std::function<QDateTime()> clock)
+        : root(data),locator(std::move(storage)),now(std::move(clock)),demo(sample) {
         ui.setupUi(this);
         setWindowTitle(QString("GG-Mail") + (demo ? "  /  " + tr("デモ・終了時に破棄") :
                        mail::managed(root) ? QString() : "  /  " + tr("読み取り専用")));
@@ -517,6 +522,14 @@ int main(int argc, char **argv) {
         app.installTranslator(&messages);
     }
     try {
+        std::unique_ptr<mail::runtime::Scope> runtime;
+        if(sample){
+            auto counter=std::make_shared<std::atomic<qulonglong>>(0);
+            auto sources=std::make_shared<mail::runtime::Sources>(mail::runtime::Sources{
+                [counter]{return QString("00000000-0000-4000-8000-%1").arg(counter->fetch_add(1)+1,12,16,QChar('0')).toStdString();},
+                []{return std::time_t(946684800);}});
+            runtime=std::make_unique<mail::runtime::Scope>(std::move(sources));
+        }
         std::unique_ptr<QTemporaryDir> temp;
         if (sample) {
             temp = std::make_unique<QTemporaryDir>();
@@ -534,7 +547,14 @@ int main(int argc, char **argv) {
                        + "\n\n日本語 / English / 中文";
             mail::createDraft(root, root / "Local", m);
         }
-        Window w(root, sample);
+        gg::registry::IdSource ids=gg::registry::newId;
+        std::function<QDateTime()> clock=[]{return QDateTime::currentDateTimeUtc();};
+        if(sample){
+            clock=[]{return QDateTime::fromSecsSinceEpoch(*mail::runtime::injectedTime()).toUTC();};
+        }
+        auto locator=std::make_shared<gg::registry::StorageLocator>(root,
+            sample?fs::path(temp->filePath("config/gg-mail").toStdString()):fs::path{},std::move(ids));
+        Window w(root, sample,locator,std::move(clock));
         w.show();
         if (test) {
             app.processEvents();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "types.hpp"
+#include "application/runtime_sources.hpp"
 
 #include <algorithm>
 #include <array>
@@ -75,6 +76,11 @@ inline string readFile(const fs::path& path, std::size_t cap) {
 }
 
 inline string identifier() {
+    if(const auto injected=runtime::injectedId()){
+        string id;
+        for(char c:*injected)if(c!='-')id+=c>='a'&&c<='f'?char(c-'a'+'A'):c;
+        return id; // Keep the existing 32-digit uppercase draft format.
+    }
     std::array<unsigned char, 16> data{};
     std::size_t pos = 0;
     while (pos < data.size()) {
@@ -92,7 +98,8 @@ inline string utcDate() {
     static constexpr const char* days[] = {"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
     static constexpr const char* months[] = {"Jan","Feb","Mar","Apr","May","Jun",
                                               "Jul","Aug","Sep","Oct","Nov","Dec"};
-    const auto now = std::time(nullptr);
+    const auto injected=runtime::injectedTime();
+    const auto now = injected?*injected:std::time(nullptr);
     std::tm utc{};
     require(now != std::time_t(-1) && ::gmtime_r(&now, &utc) != nullptr);
     char date[64];

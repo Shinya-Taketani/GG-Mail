@@ -1,0 +1,36 @@
+#pragma once
+#include "domain/account_registry.hpp"
+#include <memory>
+
+namespace gg::registry::io {
+// All names are single components. Descriptors pin every traversed directory.
+class Directory {
+    int fd_=-1;
+    fs::path path_;
+    bool privateLeaf_=false;
+    bool created_=false;
+    Directory(int fd,fs::path path,bool privateLeaf):fd_(fd),path_(std::move(path)),privateLeaf_(privateLeaf) {}
+public:
+    explicit Directory(const fs::path&, bool create=false, bool privateLeaf=false);
+    Directory(Directory&&) noexcept;
+    Directory& operator=(Directory&&) noexcept;
+    Directory(const Directory&)=delete;
+    ~Directory();
+    int fd() const { return fd_; }
+    const fs::path& path() const { return path_; }
+    bool created() const { return created_; }
+    Identity identity() const;
+    void check() const;
+    Directory child(const std::string&,bool create=false) const;
+    std::optional<QByteArray> read(const std::string&) const;
+    void write(const std::string&, const QJsonObject&, const std::optional<QByteArray>& expected,
+               const Checkpoint& checkpoint={}) const;
+};
+class WriteLock {
+    int fd_=-1;
+public:
+    explicit WriteLock(const Directory&);
+    WriteLock(const WriteLock&)=delete;
+    ~WriteLock();
+};
+}

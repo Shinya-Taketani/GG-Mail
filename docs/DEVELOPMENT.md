@@ -54,7 +54,7 @@ VS Code は任意の開発環境です。導入済みなら後述の推奨拡張
 
 ## 3. ブランチと通常の Git 手順
 
-main で直接開発せず、`feature/番号-内容` または `fix/番号-内容` を使います。1つの目的につき1PRとし、要件ID・実装・テスト・関連文書を対応付けます。今回の `001` は作業番号で、公開 Issue 番号ではありません。
+main で直接開発せず、`feature/番号-内容` または `fix/番号-内容` を使います。1つの目的につき1PRとし、要件ID・実装・テスト・関連文書を対応付けます。以下の `001` は開発基盤整備の例で、公開 Issue 番号ではありません。作業003は `feature/003-account-registry` と指定された変更一覧を使います。
 
 作業ツリーとステージがクリーンであることを確認した後、新規作業なら次のように同期して分岐します。既存編集がある場合はそのまま保全し、先に扱いを確認します。
 
@@ -69,7 +69,7 @@ git switch -c feature/001-development-foundation
 
 編集後にビルド・テストを実施し、未追跡ファイルも含めて差分を確認します。公開前には `git config --get user.name` と `git config --get user.email` でコミット用の名前・アドレスを確認します。必要なら GitHub の非公開用アドレスを使い、文書・差分にも個人情報が含まれないことを確認します。認証用トークンを含む remote URL を表示・共有しません。
 
-今回の8ファイルを例にしたステージ・公開手順は以下です。これは利用者が検証結果を確認した後に行う操作で、今回の実装担当はステージ・コミット・push・PR公開を行いません。
+作業001の8ファイルを例にしたステージ・公開手順は以下です。作業003ではこの一覧を流用せず、レビューした対象を明示します。これは利用者が検証結果を確認した後に行う操作で、実装担当は依頼されたローカル作業でステージ・コミット・push・PR公開を行いません。
 
 ```bash
 git status --short --untracked-files=all
@@ -87,11 +87,11 @@ git commit -m "開発基盤とCI・開発文書を整備"
 git push -u origin feature/001-development-foundation
 ```
 
-`git diff --check` だけでは新規未追跡ファイルを検査できません。ステージ後の `git diff --cached --check` で8ファイルすべてを確認します。エージェントの検証では別の一時インデックスを使い、通常のステージ領域を変更しません。`git add .` や `git add --renormalize` は使いません。
+`git diff --check` だけでは新規未追跡ファイルを検査できません。上記の作業001ではステージ後の `git diff --cached --check` で8ファイルすべてを確認します。作業003ではステージが禁止されているため、未追跡ファイルを明示してUTF-8・LF・末尾空白を検査し、`/dev/null` との比較をレビュー用差分に含めます。通常のインデックスも変更しません。`git add .` や `git add --renormalize` は使いません。
 
 GitHub で base を main にしたPRを作り、目的、関連 Issue・要件ID、確認手順、期待結果・実測結果、未実施項目、データへの影響、戻し方を記載します。レビューでは互換性、原本保護、移行・試行の無変更、保存・復旧、通信と権限、重複送信・二重振り分け防止、実データ混入、3言語、テスト、文書を確認します。未検証を合格にせず、該当なしの場合も理由を書きます。
 
-この初回PRではテンプレートがまだ main にないため、[pull_request_template.md](../.github/pull_request_template.md) を手動で本文へコピーします。レビューとCI成功を確認してマージした後、ローカルの作業がクリーンな状態で次のように同期します。作業ブランチの削除は必要に応じて別途判断します。
+PR本文案は [pull_request_template.md](../.github/pull_request_template.md) に沿って用意します。レビューとCI成功を確認して利用者がマージした後、ローカルの作業がクリーンな状態で次のように同期します。作業ブランチの削除は必要に応じて別途判断します。
 
 ```bash
 git fetch origin
@@ -101,23 +101,31 @@ git merge --ff-only origin/main
 
 ## 4. 標準ビルドと自動テスト
 
-リポジトリ直下で各コマンドの成功を確認し、失敗したらその段階で調査します。
+リポジトリ直下で各コマンドの成功を確認し、失敗したらその段階で調査します。HOME・XDGとセッションバスを隔離し、合成データの権限も `umask 077` に揃えます。Git操作はこのサブシェルの外で行います。
 
 ```bash
 cd "$HOME/src/GG-Mail"
-cmake --preset debug
-cmake --build --preset debug
-results_dir="$(mktemp -d)"
-QT_QPA_PLATFORM=offscreen LANG=C.UTF-8 LC_ALL=C.UTF-8 \
-  ctest --preset debug --no-tests=error --output-on-failure \
-  --output-junit "$results_dir/gg-mail-ctest.xml"
+(
+  set -eu
+  umask 077
+  gg_work="$(mktemp -d)"
+  export HOME="$gg_work/home" XDG_CONFIG_HOME="$gg_work/config" XDG_DATA_HOME="$gg_work/data"
+  export XDG_CACHE_HOME="$gg_work/cache" XDG_STATE_HOME="$gg_work/state" XDG_RUNTIME_DIR="$gg_work/run"
+  mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=$gg_work/no-session-bus"
+  export QT_QPA_PLATFORM=offscreen LANG=C.UTF-8 LC_ALL=C.UTF-8
+  cmake --preset debug
+  cmake --build --preset debug
+  ctest --preset debug --no-tests=error --output-on-failure --output-junit "$gg_work/gg-mail-ctest.xml"
+  printf 'JUnit %s\n' "$gg_work/gg-mail-ctest.xml"
+)
 ```
 
 設定で依存関係を検出し、ビルドで英語・簡体字中国語の TS から QM を生成してアプリに組み込みます。日本語はソース言語です。`QT_QPA_PLATFORM=offscreen` により表示サーバーなしで GUI 試験を行えます。テストは一時ディレクトリ内に合成データを作ります。
 
-既存13件は `native`、`draft`、`store`、`engine`、`rules_import`、`filestore`、`migration`、`editor`、`filterui`、`ui_ja`、`ui_en`、`ui_zh`、`import_zip` です。詳細は [TESTING.md](TESTING.md) の表を参照してください。設計の受入試験36項目とは件数の意味が異なります。テストを削除・無効化・条件緩和して成功にしません。
+既存13件は `native`、`draft`、`store`、`engine`、`rules_import`、`filestore`、`migration`、`editor`、`filterui`、`ui_ja`、`ui_en`、`ui_zh`、`import_zip` です。作業003で `account_store` を加え、必須は14件です。詳細は [TESTING.md](TESTING.md) を参照してください。設計の受入試験36項目とは件数の意味が異なります。テストを削除・無効化・条件緩和して成功にしません。
 
-CI の JUnit 照合は、既存13件の名前と各 testcase の `status="run"`、`skipped`・`failure`・`error` 要素がないことを確認します。追加テストは許容し、名前の重複は拒否します。照合処理は [.github/workflows/ci.yml](../.github/workflows/ci.yml) に置きます。処理を変更するときは同じ Python 部分をローカルの JUnit に対して実行し、一時コピーから1件を除外した場合と1件に `skipped` を付けた場合も失敗になることを確認します。失敗を作るために既存テストやデータを変更しません。
+CI の JUnit 照合は、必須14件の名前と各 testcase の `status="run"`、`skipped`・`failure`・`error` 要素がないことを確認します。追加テストは許容し、名前の重複は拒否します。照合処理は [.github/workflows/ci.yml](../.github/workflows/ci.yml) に置きます。処理を変更するときは同じ Python 部分をローカルの JUnit に対して実行し、一時コピーから1件を除外した場合と1件に `skipped` を付けた場合も失敗になることを確認します。失敗を作るために既存テストやデータを変更しません。CIのCTestも一時HOME・XDG・無効なセッションバス・umask 077で実行します。
 
 ## 5. VS Code とデモの手動試験
 
@@ -126,7 +134,7 @@ cd "$HOME/src/GG-Mail"
 code .
 ```
 
-[.vscode/extensions.json](../.vscode/extensions.json) の C/C++ と CMake Tools を導入します。CMake の configure-on-open はオフです。Ctrl+Shift+B は `Mail: Build`（設定の後にビルド）、タスク実行の `Mail: Test` はビルド後にCTestを実行します。F5 では **Demo (GDB)** を選びます。`MailData (GDB)` は通常データを開くため、この開発手順では選びません。F5 前のタスクも `Mail: Build` です。
+[.vscode/extensions.json](../.vscode/extensions.json) の C/C++ と CMake Tools を導入します。CMake の configure-on-open はオフです。Ctrl+Shift+B は `Mail: Build`（設定の後にビルド）、既存の `Mail: Test` はビルド後にCTestを実行します。作業003の正式な隔離検証には第4節のサブシェルを使います。F5 では **Demo (GDB)** を選びます。`MailData (GDB)` は通常データを開くため、この開発手順では選びません。F5 前のタスクも `Mail: Build` です。
 
 KDE / Wayland 上の端末から直接起動する場合は、offscreen を設定せず実行します。
 
@@ -171,3 +179,34 @@ main の推奨設定はPR必須、GitHub Actions の `linux-debug` 成功必須�
 日本語を標準とし、英語と簡体字中国語に対応します。UI文言は Qt 翻訳対象にし、表示言語と保存名・IDを分離します。コード・文書の文字コードは UTF-8、改行は LF です。[.gitattributes](../.gitattributes) はテキストのLFとバイナリの無変換を指定しますが、UTF-8への自動変換はしません。
 
 認証情報は平文で保存せず、証明書エラーを無視しません。通信機能を追加するときは [ROADMAP.md](ROADMAP.md) の段階ごとに、原本保護、移行・試行による意図しない変更の防止、重複送信・二重振り分け防止を確認します。
+
+## 8. 作業003の保存先台帳
+
+[StorageLocator](../src/application/storage_locator.hpp) は一覧・解決・明示登録を画面から分離します。[ドメイン型](../src/domain/account_registry.hpp) と [保存アダプター](../src/adapters/account_registry.cpp)、[厳格JSONと同期保存](../src/adapters/registry_io.cpp) を追加しました。既存コードを一括移動せず、メイン画面と設定移行先の列挙、`gg::Account` の解決に接続しています。アカウント追加画面・通信設定はまだありません。
+
+メールルートをM、`M/.ggmail/profiles/default` をD、設定ルートをXとします。Xは絶対パスの `XDG_CONFIG_HOME/gg-mail`、未設定・空・相対なら `~/.config/gg-mail` です。デモ・自己試験では一時ルートと専用Xを使い、初期草稿の作成前に [RuntimeSources](../src/application/runtime_sources.hpp) を組み立てます。旧草稿・ルール・台帳・一時ファイルのID発行と草稿・ルール保存・デモ新着の時刻を差し替え、既存ワーカースレッドでも同じ依存先を使います。旧草稿のID表記は従来の大文字16進32桁を維持します。通常呼出しの既定は従来の実時刻・乱数です。台帳自体に時刻は保存しません。保管庫アダプターやネットワーク処理は作業003にはありません。
+
+- 空の正当なルートは従来どおり管理印・Local・標準5フォルダを初期化します。無印の非空データは参照専用です。一覧・試行・取消だけで台帳・設定・ロックは作りません。一覧で本文・添付は読みません。
+- `list()` の未登録候補tokenは起動中の実体単位です。表示名で統合せず、登録済みと同じ旧名の候補は重複表示しません。`newMailbox()` はメモリ上の候補だけを作ります。
+- `registerMailbox(token, manifestRev)` だけが明示登録を行います。Dのロックを先に取り、ロック後とrename前に期待版・内容・実体を再確認します。P・AはUUID v4で、再登録しても変えません。
+- 旧保存先の物理名を変えず、旧名の元のUTF-8バイト列から求めたKを維持します。既存の `D/accounts/K` と旧owner、メールID・相対パス、ルール・状態・取消履歴はそのままです。既存草稿の書換・一括移行はしません。
+- 新設保存先は `legacyName=null`、`D/accounts/A`、owner=Aで、5フォルダを論理生成します。草稿の解決先は `D/accounts/A/drafts` です。旧APIの草稿保存先は従来どおりで、登録済みmanaged保存先の草稿は新領域に保存します。
+- 初回は `X/installation.json` を排他生成し、manifest確定後に `X/profiles/P/accounts.json` の空形式を同期し、bindingを最後に確定します。既存accounts.jsonを空で上書きしません。通信登録Cはまだ作りません。
+- 既存のXでIが欠落していれば、台帳未作成でも再発行を拒否します。新規Xを今回排他作成できた場合だけ初回のIを発行します。
+- 中断後は既存Aを選び直し、`registerMailbox(A, 現在版, true)` による本人の再確認を必要とします。再確認だけで実体不一致のbindingを付け替えることはできません。I欠落、複製P、ルート・旧フォルダの差し替え、不正台帳は書込を止め、自動補修・I再発行・別ルートへの再結合をしません。
+
+managed保存先の追加時も、binding確定後に専用drafts領域を同期生成してから利用可能にします。領域が未生成なら未完了として止め、対象Aの再確認で再開します。未完了のAを飛び越えた別保存先の追加は拒否します。既存bindingの実体情報は保持し、保存中も繰り返し照合するため、途中のフォルダ差し替えを新しい実体として取り込みません。
+
+管理ファイルは厳密なUTF-8・JSON・format=1、4 MiB以下、台帳1,024件以下とし、未知キー・型違い・必須欠落・全階層のデコード後重複キーを拒否します。ディレクトリFDを固定し、成分ごとのO_NOFOLLOW、所有者・権限・種別・実体・ハードリンクを検査します。新設は0700/0600で、既存メールの一括chmodはしません。ファイルfsync・rename・親fsyncを使い、rename後の同期失敗は「結果未確認」と区別します。stickyな一時領域の親は許容しますが、選択した子の所有・権限と実体を検査します。
+
+Flatpak入力だけの検証は、存在しない新規入力先を指定します。これはFlatpakコマンド・ネットワーク・インストールを呼びません。フル実行は利用者環境への導入を含むため、この作業では実行しません。
+
+```bash
+gg_work="$(mktemp -d)"
+bash tools/build-flatpak.sh --prepare-input "$gg_work/input"
+cmake -S "$gg_work/input" -B "$gg_work/build" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+cmake --build "$gg_work/build" --parallel 2
+```
+
+旧版へ戻す場合も新台帳・新規草稿・設定の削除や移行元への書き戻しは行わず、メールルートと設定を保全します。旧版はmanaged保存先を認識できないため、新領域の草稿は退避・再利用方法を別途確認します。作業004は、今回のレビュー・PR・CI成功・main統合後の別依頼で開始します。

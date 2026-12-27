@@ -1,5 +1,6 @@
 #pragma once
 #include "types.hpp"
+#include "application/runtime_sources.hpp"
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QStringList>
@@ -24,7 +25,10 @@ class QWidget;
 namespace gg {
 using Obj=QJsonObject;
 using Arr=QJsonArray;
-inline QString uuid(){return QUuid::createUuid().toString(QUuid::WithoutBraces);}
+inline QString uuid(){
+    if(const auto injected=mail::runtime::injectedId())return QString::fromStdString(*injected);
+    return QUuid::createUuid().toString(QUuid::WithoutBraces);
+}
 struct Plan {
     Obj after;            // updated state (including folder); keep unchanged fields
     QList<Obj> copies;    // state incl destination folder

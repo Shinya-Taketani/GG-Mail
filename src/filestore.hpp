@@ -1,6 +1,7 @@
 #pragma once
 #include "filters.hpp"
 #include "store.hpp"
+#include "application/storage_locator.hpp"
 #include <QSet>
 #include <atomic>
 
@@ -44,7 +45,12 @@ struct Result { int committed=0; bool cancelled=false; };
 class Account {
 public:
     fs::path account,base;
-    explicit Account(const fs::path& account);
+    std::shared_ptr<registry::StorageLocator> locator;
+    registry::Mailbox storage;
+    explicit Account(const fs::path& account,std::shared_ptr<registry::StorageLocator> locator={});
+    bool writable() const;
+    fs::path source(const QString& relative) const;
+    fs::path createDraft(const mail::Message&) const;
     Obj book(QString version={}) const;
     QStringList history() const;
     void save(Obj book) const;

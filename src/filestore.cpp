@@ -1,4 +1,5 @@
 #include "filestore.hpp"
+#include "adapters/registry_io.hpp"
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QJsonDocument>
@@ -45,13 +46,19 @@ void privateDirectories(const fs::path& p){
     }
 }
 struct Lock {
+    registry::io::Directory profile;
+    registry::io::WriteLock write;
     Fd dir;
-    static int openAccount(const Account& a) {
-        ensure(mail::managed(a.account.parent_path()) && mail::plainPath(a.account));
-        privateDirectories(a.base);
-        return directory(a.base);
+    static registry::io::Directory profileDirectory(const Account& a) {
+        ensure(a.writable());registry::io::Directory root(a.account.parent_path());ensure(a.writable());
+        return root.child(".ggmail",true).child("profiles",true).child("default",true);
     }
-    explicit Lock(const Account& a):dir(openAccount(a)) {
+    static int openAccount(const Account& a,const registry::io::Directory& profile) {
+        ensure(a.writable());
+        auto dir=profile.child("accounts",true).child(a.base.filename().native(),true);
+        return ::dup(dir.fd());
+    }
+    explicit Lock(const Account& a):profile(profileDirectory(a)),write(profile),dir(openAccount(a,profile)) {
         ensure(!::flock(dir.value,LOCK_EX|LOCK_NB));
     }
 };
@@ -109,9 +116,23 @@ Obj targets(const Obj& book,const Obj& folders){
     return bindings;
 }
 }
-Account::Account(const fs::path& a):account(a) {
-    ensure(mail::plainPath(a) && a.filename()!=".ggmail" && mail::native_detail::safePart(a.filename().native()));
-    base=a.parent_path()/".ggmail/profiles/default/accounts"/str(hash(pathString(a.filename()).toUtf8()));
+Account::Account(const fs::path& a,std::shared_ptr<registry::StorageLocator> l):account(a),locator(std::move(l)) {
+    if(!locator)locator=std::make_shared<registry::StorageLocator>(a.parent_path());
+    storage=locator->resolve(a);base=storage.base;
+}
+bool Account::writable() const {
+    const auto current=locator->resolve(account);
+    return current.writable&&current.profileId==storage.profileId&&current.accountId==storage.accountId&&current.base==base;
+}
+fs::path Account::source(const QString& relative) const {
+    ensure(safeRelative(relative));
+    if(storage.managed()&&relative.startsWith("草稿/"))return storage.drafts/str(relative.sliced(3));
+    return account/str(relative);
+}
+fs::path Account::createDraft(const mail::Message& message) const {
+    Lock lock(*this);
+    if(!storage.managed())return mail::createDraft(account.parent_path(),account,message);
+    privateDirectories(storage.drafts);return mail::saveDraft(storage.drafts,message);
 }
 Obj Account::book(QString id) const {
     if(id.isEmpty()){
@@ -164,7 +185,8 @@ void Account::save(Obj data) const {
     data["format"]=1;data["owner"]=pathString(account.filename());
     data["bindings"]=targets(data,registry);
     data["previous"]=previous;data["version"]=id;
-    data["time"]=QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+    const auto injected=mail::runtime::injectedTime();
+    data["time"]=(injected?QDateTime::fromSecsSinceEpoch(*injected).toUTC():QDateTime::currentDateTimeUtc()).toString(Qt::ISODateWithMs);
     const auto generation=base/"rules"/str(id);
     privateDirectories(generation);
     publish(generation/"rules.json",data);
@@ -173,8 +195,10 @@ void Account::save(Obj data) const {
 Obj Account::folders() const {
     Obj result;
     std::vector<mail::Folder> all;
-    for(const auto& n:mail::topNames)
-        if(mail::realDir(account/n))mail::collect(account,account/n,all,1);
+    for(const auto& n:mail::topNames){
+        if(storage.managed()){if(n!="User")result[pathString(n)]="managed:"+storage.accountId+":"+pathString(n);}
+        else if(mail::realDir(account/n))mail::collect(account,account/n,all,1);
+    }
     for(auto& f:all){
         auto name=pathString(f.path.lexically_relative(account));
         if(safeRelative(name))result[name]=stamp(f.path);
@@ -215,7 +239,7 @@ void scan(const Account& account,const Query& q,const Obj& state,const Obj& regi
     std::set<fs::path> files;
     for(auto it=registry.begin();it!=registry.end();++it){
         if(!contains(q,it.key()))continue;
-        const auto folder=account.account/str(it.key());
+        const auto folder=account.storage.managed()&&it.key()=="草稿"?account.storage.drafts:account.account/str(it.key());
         if(!mail::realDir(folder))continue;
         for(auto& f:mail::children(folder,false)){
             auto ext=mail::native_detail::lower(f.extension().native());
@@ -229,13 +253,13 @@ void scan(const Account& account,const Query& q,const Obj& state,const Obj& regi
         auto src=s["source"].toString();
         ensure(safeRelative(src) && src.contains('/'));
         if(!contains(q,s["folder"].toString()))continue;
-        files.insert(account.account/str(src));
+        files.insert(account.source(src));
         if(it.key()!=s["origin"].toString())copies.insert(s["origin"].toString(),it.key());
     }
     job.total=int(files.size());
     for(auto& file:files) {
         if(job.cancel)break;
-        const auto rel=pathString(file.lexically_relative(account.account));
+        const auto rel=account.storage.managed()?"草稿/"+pathString(file.filename()):pathString(file.lexically_relative(account.account));
         const auto original=rel.section('/',0,-2);
         const auto prefix=rel.toUtf8()+'\0';
         std::vector<mail::Message> records;

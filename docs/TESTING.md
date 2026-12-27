@@ -6,11 +6,7 @@
 
 プロジェクトのルートで実行します。CTest の標準試験は一時ディレクトリに合成データを作成するため、実メールは不要です。
 
-```bash
-cmake --preset debug &&
-cmake --build --preset debug &&
-ctest --preset debug
-```
+現在の再実行コマンドは [AGENTS.md](../AGENTS.md) と [開発手順](DEVELOPMENT.md) にあります。作業003以降はHOME・XDG・セッションバスを隔離し、umask 077で実行します。以下の13件の記録はv0.3.0時点の範囲で、作業003の追加結果は末尾に分けます。
 
 | 試験名 | 確認したこと |
 |---|---|
@@ -57,3 +53,29 @@ Linux、GCC 14、Qt 6.8.2、オフスクリーンで CTest 13/13 が合格しま
 - src/import.cpp が入力の検査と変換を行います。src/migration.cpp で前回の入力、ローカル編集、今回の設定を元の並び順で比較します。同名ルールは一つにまとめません。行の挿入や並べ替えを伴う再取り込みでは、採用側と順序を確認してください。
 - src/filestore.cpp はアカウント別の状態管理を担当します。元ファイルの相対位置、レコード内容の照合値、同一レコードの通し番号で各メールを識別します。ローカルの移動・コピーで原本と添付を共用します。適用前に対象を再評価します。状態は1ファイルあたり128 MiBを上限とします。
 - src/main.cpp、src/filterui.cpp、src/editor.cpp はメイン画面、確認・移行、ルール管理と編集を担当します。画面を閉じるときの保存・取消と、適用前の試行を区別しています。
+
+## v0.4.0 作業003：保存先台帳の検証範囲
+
+関連要件はF04・F05、回帰保護はF01～F03・F06～F07です。詳細設計本文は別途参照しておらず、正式指示書に収録された§04～05・10～11・16～19・25と§21～23・26の条件を実装・試験へ対応付けました。アプリの版は0.3.1のままです。
+
+| 条件・設計節 | 実装 | account_storeの試験関数と確認内容 |
+|---|---|---|
+| A01・A02、§04～05・10～11 | application/storage_locator.hpp、adapters/account_registry.cpp、main.cpp | observationAndCancel：一覧・試行・新規候補の取消で副作用0、無印参照専用。registrationAndManaged：登録、再登録、再起動、P/A不変、重複表示なし、論理5フォルダ、managed草稿保存 |
+| A09、§19・共通規約 | application/runtime_sources.hpp、draft.hpp、filters.hpp、main.cpp | deterministicRuntime：別スレッドにもID発行を注入し、旧草稿2件の重複なし・元のID表記・固定Date、旧ルールの保存時刻、managed草稿の固定Dateと再読込、終了後の依存先解除を確認 |
+| F01～F03・F06～F07、§10～11 | filestore.cpp、filterui.cpp | legacyHistoryAndUndo：旧K・owner・メールID・元ファイル・ルール履歴・状態・folders.jsonを維持し、登録後の取消で元に戻る |
+| A02・A09、§16～19・25 | account_registry.cpp | interruptionRecovery・interruptedManagedAppend：legacy/managed初回と既存bindingがあるmanaged追加の計12境界で子プロセスを終了。再確認なし・別Aへの飛び越しを拒否し、既存A/Pを再利用しても増殖なし |
+| A09、§10～11・19 | account_registry.cpp、registry_io.cpp | changedEntities：複製P、ルート差し替え、旧フォルダ差し替えを拒否。invalidCandidates：同名相当・Unicode正規化衝突・不正UTF-8・予約名・リンクを自動採用しない |
+| S08、§10～16・25 | registry_io.cpp、account_registry.cpp | strictJsonAndCorruption・schemaFailureMatrix：重複キーとエスケープ別名、入れ子、型・版・未知キー・件数上限・不正binding・I欠落を拒否し既存ファイルを保持 |
+| S08、§10～16・25 | registry_io.cpp、filestore.cpp | concurrentRegistration：実プロセス2本を旧版で待ち合わせ、先行登録だけ確定し後発Conflict。changedDuringCommit：保存中の旧フォルダ差し替えでbinding不変。permissionsLocksAndAtomicity：排他、権限、ハードリンク、FIFO、ファイルサイズ制限による書込失敗と、rename前の不変・rename後の結果未確認を検証 |
+
+既存13件は削除・緩和せず、account_storeを追加して必須14件とします。CIも同じ14名を照合します。初回登録の途中停止でmanifestだけが残った場合、本人の再確認を伴う既存Aの再開だけを許可します。実体不一致や破損を自動修復する試験ではありません。
+
+A01は空・管理済み・無印非空のサービスと従来UI起動、A02はローカル登録・取消・再登録、A09は合成データと実体識別、S08は台帳保存境界の**部分確認**です。A02の通信登録と画面、A09の実環境間の運用、S08の実ディスク満杯・実機電源断は未確認です。書込失敗の実測にはRLIMIT_FSIZE、同期境界には障害注入を使い、実ディスク満杯を実施済みとはしません。
+
+実メール・実設定・認証情報・日常利用の保管庫は使いません。デモ・自己試験は専用設定ルートと合成のID・時刻を使用します。作業003にはDNS・IMAP・SMTP・OAuth・保管庫の実装や照会経路を追加していません。実保管庫の隔離実機試験、KDE / Waylandでの新UI操作、実Flatpakは未実施で、後工程に残します。v0.4.0全体のA01～A10・S01～S10や正式版36項目の合格を意味しません。
+
+2026年12月27日のローカル実測では、基点ff4daf5の一時コピーで13/13、作業003のDebugで14/14が成功しました。CI内の隔離CTestラッパーと同一JUnit照合もローカルで14/14成功しました。account_storeを除いたXML、skipped・failure・error・notrun・重複を付けたXMLはそれぞれexit 1、追加の成功試験はexit 0でした。元テストと元XMLは変更していません。
+
+Flatpakの許可入力27ファイルについて階層・ソースとのバイト一致、既存先・リンクの拒否、準備モードのFlatpakコマンド呼出し0回を確認しました。収集入力だけからBUILD_TESTING=OFFのReleaseビルドと日英中の自己試験も成功しました。これはホストでのオフライン検証で、実Flatpak試験ではありません。人工の通常設定領域をinotifyで監視した3言語の自己試験では、open/access/modify/create/delete通知は0件でした。
+
+環境はGCC 15.2.0、CMake/CTest 4.2.3、Qt 6.10.2、変更後のPython試験は3.14.4です。Qt 6.4実機の確認は未実施です。actionlintは未導入のため未実施で、PyYAMLによるYAMLと構造、全runのbash構文、実際のCTest/JUnit処理で代替検査しました。GitHub Actionsは未実施です。検証過程ではファイルシステムrootのUIDが名前空間で異なる環境を確認し、固定したroot FDの所有者を信頼基点にするよう修正しました。合成データの作成条件は指定のumask 077に統一しています。

@@ -354,8 +354,8 @@ void migrate(QWidget* parent,const Account& active,const Query& q,QString path) 
     layout->addRow(FilterUI::tr("文字コード"),encoding);
     encoding->addItems({FilterUI::tr("自動検出"),"UTF-8","CP932"});
     QStringList accounts;
-    for(auto& f:mail::folders(active.account.parent_path())){
-        const auto name=pathString(f.account.filename());
+    for(const auto& box:active.locator->list()){
+        const auto name=pathString(box.account.filename());
         if(!accounts.contains(name))accounts<<name;
     }
     to->addItem(FilterUI::tr("アカウントを選択"));to->addItems(accounts);
@@ -397,7 +397,7 @@ void migrate(QWidget* parent,const Account& active,const Query& q,QString path) 
         // A single file carries no source name. Bind to the chosen account so
         // a later import via the matching archive cannot duplicate the rules.
         if(src.account.isEmpty())src.account=to->currentText();
-        Account account(active.account.parent_path()/to->currentText().toStdString());
+        Account account(active.account.parent_path()/to->currentText().toStdString(),active.locator);
         auto parsed=run(parent,FilterUI::tr("ルールを解析しています…"),[&,codec=encoding->currentIndex()?encoding->currentText():QString()](Job& job){
             auto out=parse(src.bytes,account.folders().keys(),codec);
             if(job.cancel)out.rules={};

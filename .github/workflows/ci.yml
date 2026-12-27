@@ -45,9 +45,17 @@ jobs:
         run: cmake --build --preset debug
 
       - name: 標準テストと3言語 UI 試験
-        run: ctest --preset debug --no-tests=error --output-on-failure --output-junit "$RUNNER_TEMP/gg-mail-ctest.xml"
+        run: |
+          umask 077
+          gg_run="$(mktemp -d "$RUNNER_TEMP/gg-mail-test.XXXXXXXX")"
+          mkdir -p "$gg_run"/{home,config,data,cache,state,run}
+          env HOME="$gg_run/home" XDG_CONFIG_HOME="$gg_run/config" \
+            XDG_DATA_HOME="$gg_run/data" XDG_CACHE_HOME="$gg_run/cache" \
+            XDG_STATE_HOME="$gg_run/state" XDG_RUNTIME_DIR="$gg_run/run" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=$gg_run/no-session-bus" \
+            ctest --preset debug --no-tests=error --output-on-failure --output-junit "$RUNNER_TEMP/gg-mail-ctest.xml"
 
-      - name: 既存13件の実行と成功を照合
+      - name: 必須14件の実行と成功を照合
         run: |
           python3 - "$RUNNER_TEMP/gg-mail-ctest.xml" <<'PY'
           import sys
@@ -57,6 +65,7 @@ jobs:
           required = {
               "native", "draft", "store", "engine", "rules_import", "filestore",
               "migration", "editor", "filterui", "ui_ja", "ui_en", "ui_zh", "import_zip",
+              "account_store",
           }
           root = ET.parse(sys.argv[1]).getroot()
           cases = list(root.iter("testcase"))
@@ -73,5 +82,5 @@ jobs:
               print("重複:", sorted(str(name) for name in duplicates))
               print("未実行・失敗:", sorted(unsuccessful))
               sys.exit(1)
-          print(f"既存13件すべて成功（追加を含む合計 {len(cases)} 件）")
+          print(f"必須{len(required)}件すべて成功（追加を含む合計 {len(cases)} 件）")
           PY

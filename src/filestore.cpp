@@ -55,7 +55,7 @@ struct Account::Selection {
     }
     void bindBase(const registry::io::Directory& base) {
         std::lock_guard guard(mutex);
-        if(!sidecars)sidecars=std::make_unique<registry::io::Directory>(base.path(),false,true);
+        if(!sidecars)sidecars=std::make_unique<registry::io::Directory>(base.duplicate());
         sidecars->check();registry::require(sidecars->identity()==base.identity(),registry::Code::Reconfirm);
     }
     void bindDrafts(registry::io::Directory directory) {
@@ -71,18 +71,43 @@ struct Account::Selection {
     }
 };
 struct AccountLock {
+    using Created=std::function<void(const registry::io::Directory&,const registry::io::Directory&)>;
+    struct Lease {
+        int fd;
+        explicit Lease(int value):fd(value) {
+            registry::require(!::flock(fd,LOCK_EX|LOCK_NB),registry::Code::Busy);
+        }
+        ~Lease(){::flock(fd,LOCK_UN);}
+        Lease(const Lease&)=delete;
+        Lease& operator=(const Lease&)=delete;
+    };
     const Account& account;
+    Created created;
     registry::io::Directory profile;
     registry::io::WriteLock write;
     registry::io::Directory base;
-    static registry::io::Directory profileDirectory(const Account& a) {
-        registry::require(a.writable(),registry::Code::Reconfirm);
-        return a.selection_->root.child(".ggmail",true).child("profiles",true).child("default",true);
+    Lease lease;
+    static registry::io::Directory child(const registry::io::Directory& parent,const std::string& name,const Created& observer) {
+        return parent.child(name,true,[&](const auto& value){if(observer)observer(parent,value);});
     }
-    AccountLock(const Account& a):account(a),profile(profileDirectory(a)),write(profile),
-        base(profile.child("accounts",true).child(a.base.filename().native(),true)) {
+    static registry::io::Directory profileDirectory(const Account& a,const Created& observer) {
+        registry::require(a.writable(),registry::Code::Reconfirm);
+        auto metadata=child(a.selection_->root,".ggmail",observer);
+        auto profiles=child(metadata,"profiles",observer);
+        auto result=child(profiles,"default",observer);
+        // The lock file may require a parent sync even in an existing profile.
+        if(observer)observer(result,result);
+        return result;
+    }
+    static registry::io::Directory baseDirectory(const Account& a,const registry::io::Directory& profile,const Created& observer) {
+        auto accounts=child(profile,"accounts",observer);
+        if(observer&&!a.selection_->reference(a.storage).baseIdentity)
+            return accounts.exclusiveChild(a.base.filename().native(),[&](const auto& value){observer(accounts,value);});
+        return child(accounts,a.base.filename().native(),observer);
+    }
+    AccountLock(const Account& a,Created observer={}):account(a),created(std::move(observer)),
+        profile(profileDirectory(a,created)),write(profile),base(baseDirectory(a,profile,created)),lease(base.fd()) {
         a.selection_->bindBase(base);
-        registry::require(!::flock(base.fd(),LOCK_EX|LOCK_NB),registry::Code::Busy);
         check("after-lock");
     }
     void check(const char* stage) const {
@@ -99,7 +124,7 @@ struct AccountLock {
         // Keep our newly created inode pinned before publishing the conventional
         // name. An EEXIST race never adopts another creator's directory.
         const auto temporary=".drafts-"+registry::newId().toStdString()+".tmp";
-        auto staged=account.selection_->legacy->exclusiveChild(temporary);
+        auto staged=account.selection_->legacy->exclusiveChild(temporary,[&](const auto& value){if(created)created(*account.selection_->legacy,value);});
         const auto expected=staged.identity();bool published=false;
         try {
             check("before-draft-publish");staged.check();
@@ -108,11 +133,13 @@ struct AccountLock {
             auto named=account.selection_->legacy->child("草稿");
             registry::require(named.identity()==expected,registry::Code::Uncertain);
             account.selection_->bindDrafts(std::move(named));
+            if(created)created(*account.selection_->legacy,*account.selection_->drafts);
+            if(account.checkpoint_)account.checkpoint_("before-draft-directory-sync");
             registry::require(!::fsync(legacyFd()),registry::Code::Uncertain);
         }catch(...) {
             if(published)throw registry::Error(registry::Code::Uncertain);
-            // Remove only this operation's empty, still-pinned temporary inode.
-            try{staged.check();if(!::unlinkat(legacyFd(),temporary.c_str(),AT_REMOVEDIR))::fsync(legacyFd());}catch(...){}
+            // An unconfirmed name is never removed on an exception. A leftover
+            // private preparation area is preferable to deleting another inode.
             throw;
         }
     }
@@ -125,7 +152,11 @@ struct DraftReceipt::State {
     std::size_t size=0;
     registry::Identity fileIdentity;
     bool renamed=false;
+    bool preparationFailed=false;
+    std::vector<std::pair<registry::io::Directory,registry::io::Directory>> preparations;
 };
+bool DraftReceipt::preparationPending() const {return state_&&state_->preparationFailed&&!state_->renamed;}
+bool DraftReceipt::commitPossible() const {return state_&&state_->renamed;}
 
 namespace {
 constexpr std::size_t maxFile=128u*1024*1024;
@@ -147,7 +178,7 @@ Obj json(const fs::path& file,bool optional=false) {
 void publish(const registry::io::Directory& parent,const std::string& name,const Obj& data,const AccountLock& lock) {
     auto b=QJsonDocument(data).toJson(QJsonDocument::Compact);
     ensure(b.size()<=qsizetype(maxFile));
-    const auto temp="."+str(uuid())+".tmp";
+    const auto bytes=std::string_view(b.constData(),std::size_t(b.size()));
     lock.check("before-write");parent.check();
     auto existing=[&]() -> std::optional<struct stat> {
         struct stat status{};
@@ -158,18 +189,19 @@ void publish(const registry::io::Directory& parent,const std::string& name,const
         return status;
     };
     const auto before=existing();
-    Fd fd(registry::io::checkedDescriptor(::openat(parent.fd(),temp.c_str(),O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600)));
-    ensure(fd.value>=0);
+    Fd fd(registry::io::checkedDescriptor(mail::draft_detail::anonymousFile(parent.fd())));
     bool renamed=false;
+    auto confirmed=[&]{registry::require(mail::draft_detail::sameFileAt(parent.fd(),name,fd.value)&&
+        mail::draft_detail::equalFileBytes(fd.value,bytes),registry::Code::Uncertain);};
+    auto publication=[&](int result,registry::Code failure){if(result){if(errno==EIO){renamed=true;throw registry::Error(registry::Code::Uncertain);}throw registry::Error(failure);}};
     try {
         ensure(!::fchmod(fd.value,0600));
         qsizetype written=0;
         while(written<b.size()) {
             auto n=::write(fd.value,b.constData()+written,b.size()-written);
-            if(n<0 && errno==EINTR) continue;
-            ensure(n>0);written+=n;
+            if(n<0&&errno==EINTR)continue;ensure(n>0);written+=n;
         }
-        ensure(!::fsync(fd.value));
+        lock.check("before-file-sync");ensure(!::fsync(fd.value));
         lock.check("before-rename");parent.check();
         const auto current=existing();
         registry::require(bool(before)==bool(current),registry::Code::Conflict);
@@ -177,17 +209,31 @@ void publish(const registry::io::Directory& parent,const std::string& name,const
             before->st_size==current->st_size&&before->st_mtim.tv_sec==current->st_mtim.tv_sec&&
             before->st_mtim.tv_nsec==current->st_mtim.tv_nsec&&before->st_ctim.tv_sec==current->st_ctim.tv_sec&&
             before->st_ctim.tv_nsec==current->st_ctim.tv_nsec,registry::Code::Conflict);
-        if(before)ensure(!::renameat(parent.fd(),temp.c_str(),parent.fd(),name.c_str()));
-        else registry::require(!::renameat2(parent.fd(),temp.c_str(),parent.fd(),name.c_str(),RENAME_NOREPLACE),registry::Code::Conflict);
+        struct stat staged{};registry::require(!::fstat(fd.value,&staged)&&staged.st_nlink==0&&
+            mail::draft_detail::equalFileBytes(fd.value,bytes),registry::Code::Conflict);
+        if(before){
+            // The write lock covers participating processes. Linux cannot
+            // atomically replace an existing name directly from an FD, so an
+            // uncooperative same-UID actor may still race link versus rename.
+            const auto temporary="."+str(uuid())+".tmp";
+            registry::require(!mail::draft_detail::linkFileAt(fd.value,parent.fd(),temporary),registry::Code::Conflict);
+            registry::require(mail::draft_detail::sameFileAt(parent.fd(),temporary,fd.value)&&
+                mail::draft_detail::equalFileBytes(fd.value,bytes),registry::Code::Conflict);
+            publication(::renameat(parent.fd(),temporary.c_str(),parent.fd(),name.c_str()),registry::Code::Io);
+        }else publication(mail::draft_detail::linkFileAt(fd.value,parent.fd(),name),registry::Code::Conflict);
         renamed=true;
-        lock.check("after-rename");
+        lock.check("after-rename");confirmed();lock.check("before-dir-sync");parent.check();confirmed();
         registry::require(!::fsync(parent.fd()),registry::Code::Uncertain);
-    } catch (...) {
+        lock.check("after-dir-sync");parent.check();confirmed();
+    }catch(...){
+        // Never remove another actor's file by an uncertain staging name. An
+        // anonymous inode is released automatically; an exposed source link
+        // left by a failed replacement is retained for manual review.
         if(renamed)throw registry::Error(registry::Code::Uncertain);
-        ::unlinkat(parent.fd(),temp.c_str(),0);
         throw;
     }
 }
+
 QString version(const Obj& data) {return data.value("version").toString();}
 bool validId(const QString& s){ return s.size()==36 && QUuid(s).toString(QUuid::WithoutBraces)==s && !QUuid(s).isNull(); }
 QString stamp(const fs::path& p) {
@@ -265,35 +311,72 @@ fs::path Account::source(const QString& relative) const {
 }
 fs::path Account::createDraft(const mail::Message& message,DraftReceipt* receipt) const {
     if(receipt)receipt->state_.reset();
-    AccountLock lock(*this);
-    if(!lock.hasDrafts())lock.createLegacyDrafts();
-    const auto folder=storage.managed()?storage.drafts:account/"草稿";
-    const auto target=reference();
+    // Validation and attachment loading happen once, before any directory or
+    // lock-file creation. Invalid input has no persistent side effects.
+    const auto prepared=mail::prepareDraft(message);
+    if(receipt){receipt->state_=std::make_shared<DraftReceipt::State>();receipt->state_->target=reference();}
     mail::DraftSaveRecord record;
+    auto observe=[&](const registry::io::Directory& parent,const registry::io::Directory& child){
+        if(child.path()==base)selection_->bindBase(child);
+        if(receipt){
+            auto& state=*receipt->state_;
+            // A staged legacy draft directory can acquire its final name. Keep
+            // its original inode pinned, replacing only the checked path value.
+            auto found=std::find_if(state.preparations.begin(),state.preparations.end(),[&](const auto& entry){return entry.second.identity()==child.identity();});
+            auto proof=std::pair(parent.duplicate(),child.duplicate());
+            if(found==state.preparations.end())state.preparations.push_back(std::move(proof));else *found=std::move(proof);
+            state.target=selection_->reference(storage);
+        }
+        if(child.path()==base&&checkpoint_)checkpoint_("before-preparation-sync");
+    };
     auto prepareEvidence=[&] {
         if(!receipt||!record.created)return;
-        auto state=std::make_shared<DraftReceipt::State>();state->target=target;state->folder=folder;
-        state->name=record.name;state->size=record.bytes.size();state->renamed=record.renamed;
-        state->digest=QCryptographicHash::hash(QByteArrayView(record.bytes.data(),qsizetype(record.bytes.size())),QCryptographicHash::Sha256);
-        state->fileIdentity={QString::number(qulonglong(record.device)),QString::number(qulonglong(record.inode))};
-        receipt->state_=std::move(state);
+        auto& state=*receipt->state_;state.target=reference();state.folder=storage.managed()?storage.drafts:account/"草稿";
+        state.name=record.name;state.size=record.bytes.size();state.renamed=record.renamed;
+        state.digest=QCryptographicHash::hash(QByteArrayView(record.bytes.data(),qsizetype(record.bytes.size())),QCryptographicHash::Sha256);
+        state.fileIdentity={QString::number(qulonglong(record.device)),QString::number(qulonglong(record.inode))};
     };
     // All receipt allocations occur before the first byte is written. After
     // rename, preserving the result needs only a non-allocating flag update.
-    auto completed=[&] {if(receipt&&receipt->state_)receipt->state_->renamed=record.renamed;};
+    auto completed=[&] {if(receipt&&receipt->state_){receipt->state_->renamed=record.renamed;if(record.renamed)receipt->state_->preparations.clear();}};
+    auto failedPreparation=[&] {if(receipt&&receipt->state_&&!record.renamed)receipt->state_->preparationFailed=true;};
     try {
-        auto saved=mail::saveDraftAt(lock.draftFd(),folder,message,[&](const char* stage){
+        AccountLock lock(*this,observe);
+        if(!lock.hasDrafts())lock.createLegacyDrafts();
+        const auto folder=storage.managed()?storage.drafts:account/"草稿";
+        auto saved=mail::savePreparedDraftAt(lock.draftFd(),folder,prepared,[&](const char* stage){
             if(std::string_view(stage)=="after-temp-open")prepareEvidence();
             lock.check(stage);
-        },receipt?&record:nullptr);
+        },&record);
         completed();return saved;
-    }catch(const mail::DraftSaveUncertain&){completed();throw registry::Error(registry::Code::Uncertain);}
+    }catch(const mail::DraftSaveUncertain&){completed();if(record.renamed)throw registry::Error(registry::Code::Uncertain);failedPreparation();throw registry::Error(registry::Code::Io);}
+    catch(const registry::Error& error){completed();if(record.renamed)throw registry::Error(registry::Code::Uncertain);
+        if(error.code==registry::Code::Uncertain||error.code==registry::Code::Io)failedPreparation();throw;}
     catch(const mail::DraftResourceUnavailable&){completed();throw registry::Error(registry::Code::Resource);}
-    catch(...){completed();if(record.renamed)throw registry::Error(registry::Code::Uncertain);throw;}
+    catch(...){completed();if(record.renamed)throw registry::Error(registry::Code::Uncertain);failedPreparation();throw;}
+}
+std::optional<AccountReference> Account::draftReference(const DraftReceipt& receipt) const {
+    if(!receipt.state_)return {};
+    try {const auto current=reference();if(current==receipt.state_->target)return current;}
+    catch(const registry::Error& error){if(error.code==registry::Code::Resource)throw;}
+    return {};
+}
+void Account::recoverDraftPreparation(DraftReceipt& receipt) const {
+    registry::require(receipt.preparationPending()&&!receipt.commitPossible(),registry::Code::Reconfirm);
+    auto& state=*receipt.state_;registry::require(reference()==state.target,registry::Code::Reconfirm);
+    for(const auto& [parent,child]:state.preparations){
+        parent.check();child.check();
+        if(checkpoint_)checkpoint_("before-preparation-resync");
+        registry::require(!::fsync(child.fd())&&!::fsync(parent.fd()),registry::Code::Io);
+        parent.check();child.check();
+    }
+    registry::require(reference()==state.target,registry::Code::Reconfirm);
+    state.preparations.clear();state.preparationFailed=false;
 }
 std::optional<fs::path> Account::confirmDraft(const DraftReceipt& receipt) const {
     registry::require(receipt.available(),registry::Code::Uncertain);
     const auto& proof=*receipt.state_;
+    registry::require(!proof.name.empty(),registry::Code::Uncertain);
     registry::require(reference()==proof.target&&writable(),registry::Code::Reconfirm);
     registry::require(selection_->drafts&&selection_->drafts->path()==proof.folder,registry::Code::Reconfirm);
     auto& drafts=*selection_->drafts;drafts.check();
@@ -319,10 +402,17 @@ std::optional<fs::path> Account::confirmDraft(const DraftReceipt& receipt) const
         after.st_nlink==1&&!(after.st_mode&0077)&&size==proof.size&&digest.result()==proof.digest,registry::Code::Uncertain);
     drafts.check();registry::require(reference()==proof.target,registry::Code::Reconfirm);
     registry::require(!::fsync(file.value)&&!::fsync(drafts.fd()),registry::Code::Uncertain);
-    struct stat finalName{};
-    registry::require(!::fstatat(drafts.fd(),proof.name.c_str(),&finalName,AT_SYMLINK_NOFOLLOW)&&
-        finalName.st_dev==opened.st_dev&&finalName.st_ino==opened.st_ino&&finalName.st_nlink==1&&
-        finalName.st_uid==::geteuid()&&!(finalName.st_mode&0077)&&S_ISREG(finalName.st_mode),registry::Code::Uncertain);
+    drafts.check();registry::require(reference()==proof.target,registry::Code::Reconfirm);
+    struct stat finalOpened{},finalName{};
+    auto unchanged=[&](const struct stat& value) {
+        return value.st_dev==opened.st_dev&&value.st_ino==opened.st_ino&&value.st_nlink==1&&
+            value.st_uid==::geteuid()&&!(value.st_mode&0077)&&S_ISREG(value.st_mode)&&value.st_size==after.st_size&&
+            value.st_mtim.tv_sec==after.st_mtim.tv_sec&&value.st_mtim.tv_nsec==after.st_mtim.tv_nsec&&
+            value.st_ctim.tv_sec==after.st_ctim.tv_sec&&value.st_ctim.tv_nsec==after.st_ctim.tv_nsec;
+    };
+    registry::require(!::fstat(file.value,&finalOpened)&&
+        !::fstatat(drafts.fd(),proof.name.c_str(),&finalName,AT_SYMLINK_NOFOLLOW)&&
+        unchanged(finalOpened)&&unchanged(finalName),registry::Code::Uncertain);
     return proof.folder/proof.name;
 }
 

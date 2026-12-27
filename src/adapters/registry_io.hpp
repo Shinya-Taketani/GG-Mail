@@ -21,10 +21,13 @@ public:
     int fd() const { return fd_; }
     const fs::path& path() const { return path_; }
     bool created() const { return created_; }
+    Directory duplicate() const;
     Identity identity() const;
     void check() const;
-    Directory child(const std::string&,bool create=false) const;
-    Directory exclusiveChild(const std::string&) const;
+    Directory child(const std::string&,bool create=false,
+                    const std::function<void(const Directory&)>& onCreated={}) const;
+    Directory exclusiveChild(const std::string&,
+                    const std::function<void(const Directory&)>& onCreated={}) const;
     void publishChild(const Directory& staged,const std::string& finalName,
                       const Checkpoint& checkpoint={}) const;
     std::optional<QByteArray> read(const std::string&) const;

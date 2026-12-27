@@ -1,4 +1,5 @@
 #include "filterui.hpp"
+#include "registry_review_cases.hpp"
 
 #include <QApplication>
 #include <QComboBox>
@@ -125,6 +126,49 @@ int count(const Account& account, QString path) {
     auto items=account.rows({path,false,{}},errors);
     CHECK(!errors);
     return int(items.size());
+}
+void incompleteManagedMigrationTargets() {
+    using registry_review_cases::Fixture;
+    using registry_review_cases::tree;
+    using registry_review_cases::manifest;
+    using registry_review_cases::local;
+    const auto originalMask=::umask(0077);
+    int protectedTargets=0,normalLocal=0,sharedStop=0;
+    for(bool append:{false,true})for(const auto boundary:{"after-manifest","after-binding"}){
+        Fixture f;bool injected=false;fs::path base;registry_review_cases::Tree injectedTree;
+        if(append){auto initial=f.locator();initial->registerMailbox(local(*initial).token,0);}
+        auto locator=f.locator([&](const char* stage){if(!injected&&std::string(stage)==boundary){
+            injected=true;const auto id=manifest(f)["mailboxes"].toArray().last().toObject()["accountId"].toString();
+            base=f.profile()/"accounts"/id.toStdString();fs::create_directories(base/"drafts");
+            write(base/"drafts/marker.txt","Synthetic external marker");injectedTree=tree(base);
+        }});
+        // Keep the original UI context from before the interrupted registration.
+        // Opening and cancelling the migration chooser only reads its locator.
+        Account active(f.root/"Local",locator);const auto localBefore=tree(f.root/"Local");
+        const auto candidate=locator->newMailbox();
+        const auto failure=registry_review_cases::rejected([&]{locator->registerMailbox(candidate.token,append?1:0);});
+        CHECK(injected&&(failure==registry::Code::Reconfirm||failure==registry::Code::Conflict));
+        const auto id=manifest(f)["mailboxes"].toArray().last().toObject()["accountId"].toString();
+        const auto source=f.parent/"filter.txt";write(source,"Synthetic\n\t\"From:\" が \"synthetic@example.invalid\" である\n\t→ \"受信\"に移動する\n");
+        for(int fresh=0;fresh<2;++fresh){
+            if(fresh)locator=f.locator();active.locator=locator;
+            const auto normal=local(*locator);
+            CHECK(normal.account==f.root/"Local");
+            const bool localAllowed=append||std::string(boundary)=="after-binding";
+            CHECK(normal.writable==localAllowed);
+            drive({[&](QDialog* dialog){
+                auto* targets=get<QComboBox>(dialog,"targetAccount");
+                CHECK(targets->findText(id)<0);++protectedTargets;
+                CHECK((targets->findText("Local")>0)==localAllowed);
+                if(localAllowed)++normalLocal;else ++sharedStop;
+                auto* buttons=dialog->findChild<QDialogButtonBox*>();CHECK(buttons&&buttons->button(QDialogButtonBox::Cancel));
+                buttons->button(QDialogButtonBox::Cancel)->click();
+            }},[&]{migrate(nullptr,active,{"受信",false,{}},pathString(source));});
+            CHECK(tree(base)==injectedTree&&tree(f.root/"Local")==localBefore);
+        }
+    }
+    CHECK(protectedTargets==8&&normalLocal==6&&sharedStop==2);::umask(originalMask);
+    std::printf("review03-1 migration-target-excluded=%d/8 normal-Local=%d/6 shared-incomplete-stop=%d/2 marker-unchanged=8/8\n",protectedTargets,normalLocal,sharedStop);
 }
 } // namespace
 
@@ -255,5 +299,6 @@ int main(int argc,char** argv) {
     CHECK(mapped["value"]=="受信/経理" && mapped["target"]=="旧経理");
     CHECK(read(file)==messages && read(config)==renamed && !fs::exists(a.account/"受信/旧経理"));
     CHECK(count(a,"受信")==2 && count(a,"受信/経理")==0);
+    incompleteManagedMigrationTargets();
     return 0;
 }

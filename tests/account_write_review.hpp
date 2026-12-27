@@ -6,6 +6,33 @@
 #include <set>
 #include <iostream>
 
+// The linker wraps fsync only for test_account_store. Every ordinary call is
+// passed straight through; the final regression arms one synthetic descriptor.
+namespace review_account_write_fsync {
+inline std::filesystem::path target;
+inline dev_t device=0;
+inline ino_t inode=0;
+inline bool armed=false,changed=false,append=false;
+}
+extern "C" int __real_fsync(int);
+extern "C" int __wrap_fsync(int descriptor) {
+    using namespace review_account_write_fsync;
+    if(armed) {
+        struct stat info{};
+        if(!::fstat(descriptor,&info)&&info.st_dev==device&&info.st_ino==inode) {
+            armed=false;
+            const int writer=::open(target.c_str(),O_WRONLY|O_NOFOLLOW|O_CLOEXEC);
+            if(writer>=0) {
+                const char replacement='X';
+                const auto offset=append?::lseek(writer,0,SEEK_END):off_t(0);
+                changed=offset>=0&&::pwrite(writer,&replacement,1,offset)==1;
+                ::close(writer);
+            }
+        }
+    }
+    return __real_fsync(descriptor);
+}
+
 namespace review_account_write {
 inline void check(bool condition) { if(!condition) throw std::runtime_error("account write review assertion failed"); }
 struct Fixture {
@@ -273,5 +300,120 @@ inline void rulesGenerationCollision() {
     try{selected.save(book);}catch(const gg::registry::Error& error){conflict=error.code==gg::registry::Code::Conflict;}
     check(conflict&&files(selected.base)==original&&directories(selected.base)==structure&&selected.book()==book);
 }
-inline void run() {staleSelection();normalRetainedSelection();lockedTargetExchange();sidecarEntityExchange();draftFolderExchange();selectedDraftDirectoryExchange();missingLegacyDraftDirectory();lightweightReferences();draftResultConfirmation();rulesGenerationCollision();}
+inline void draftValidationBeforePreparation() {
+    Fixture fixture;gg::Account selected(fixture.root/"Local",fixture.locator);
+    auto invalid=message();invalid.to="badaddress";gg::DraftReceipt receipt;
+    bool invalidInput=false;
+    try{selected.createDraft(invalid,&receipt);}catch(const std::runtime_error& e){invalidInput=std::string_view(e.what())=="draft operation failed";}
+    check(invalidInput&&!receipt.available()&&!std::filesystem::exists(fixture.root/".ggmail"));
+    check(files(fixture.root/"Local/草稿").empty()&&selected.writable());
+    // Failure after our own base creation may update only that pinned receipt.
+    bool injected=false;
+    gg::Account owned(selected.reference(),fixture.locator,[&](const char* stage){
+        if(!injected&&std::string(stage)=="after-lock"){injected=true;throw gg::registry::Error(gg::registry::Code::Io);}
+    });
+    const auto initial=owned.reference();bool io=false;
+    try{owned.createDraft(message(),&receipt);}catch(const gg::registry::Error& e){io=e.code==gg::registry::Code::Io;}
+    const auto updated=owned.draftReference(receipt);
+    check(injected&&io&&updated&&updated->baseIdentity&&!initial.baseIdentity&&receipt.preparationPending()&&!receipt.commitPossible());
+    check(files(fixture.root/"Local/草稿").empty());
+    gg::Account reopened(*updated,fixture.locator);check(reopened.writable());
+    std::filesystem::rename(owned.base,owned.base.parent_path()/"retained-owned-base");
+    std::filesystem::create_directory(owned.base);
+    check(!owned.draftReference(receipt)&&!owned.writable());
+    // An external creation since selection never becomes an owned base.
+    Fixture external;gg::Account stale(external.root/"Local",external.locator);
+    const auto expected=stale.reference();
+    {gg::Account creator(external.root/"Local",external.locator);creator.save(creator.book());}
+    const auto before=files(external.root);
+    bool conflict=false;
+    try{stale.createDraft(message(),&receipt);}catch(const gg::registry::Error& e){conflict=e.code==gg::registry::Code::Conflict;}
+    const auto unchanged=stale.draftReference(receipt);
+    check(conflict&&stale.reference()==expected&&unchanged&&!unchanged->baseIdentity&&files(external.root)==before);
+    std::cout<<"Review03 validation: invalid-no-metadata=1 owned-reference=1 external-reference-rejected=2\n";
+}
+inline void draftPreparationRecovery() {
+    int recovered=0,cancelled=0,continued=0,exchanged=0;
+    for(bool legacyDrafts:{false,true})for(int action=0;action<4;++action){
+        Fixture fixture;if(legacyDrafts)check(std::filesystem::remove(fixture.root/"Local/草稿"));
+        bool failed=false,repeat=false;gg::DraftReceipt receipt;
+        const std::string boundary=legacyDrafts?"before-draft-directory-sync":"before-preparation-sync";
+        gg::Account selected(fixture.root/"Local",fixture.locator,[&](const char* stage){
+            if(!failed&&stage==boundary){failed=true;throw gg::registry::Error(gg::registry::Code::Io);}
+            if(repeat&&std::string(stage)=="before-preparation-resync")throw gg::registry::Error(gg::registry::Code::Io);
+        });
+        bool io=false;try{selected.createDraft(message(),&receipt);}catch(const gg::registry::Error& e){io=e.code==(legacyDrafts?gg::registry::Code::Uncertain:gg::registry::Code::Io);}
+        check(failed&&io&&receipt.preparationPending()&&!receipt.commitPossible()&&files(fixture.root/"Local/草稿").empty());
+        const auto expected=selected.draftReference(receipt);check(bool(expected));
+        if(action==0){
+            selected.recoverDraftPreparation(receipt);
+            check(!receipt.preparationPending()&&!receipt.commitPossible()&&files(fixture.root/"Local/草稿").empty());
+            const auto saved=selected.createDraft(message(),&receipt);
+            check(mail::readDraft(saved).body==message().body&&files(saved.parent_path()).size()==1);++recovered;
+        }else if(action==1){
+            receipt=gg::DraftReceipt{};check(files(fixture.root/"Local/草稿").empty());
+            gg::Account reopened(*expected,fixture.locator);check(reopened.writable());++cancelled;
+        }else if(action==2){
+            repeat=true;bool denied=false;
+            try{selected.recoverDraftPreparation(receipt);}catch(const gg::registry::Error& e){denied=e.code==gg::registry::Code::Io;}
+            check(denied&&receipt.preparationPending()&&files(fixture.root/"Local/草稿").empty());++continued;
+        }else{
+            const auto target=legacyDrafts?fixture.root/"Local/草稿":selected.base;
+            std::filesystem::rename(target,target.parent_path()/"retained-preparation");std::filesystem::create_directory(target);
+            const auto before=files(fixture.root);bool denied=false;
+            try{selected.recoverDraftPreparation(receipt);}catch(const gg::registry::Error& e){denied=e.code==gg::registry::Code::Reconfirm;}
+            check(denied&&!selected.draftReference(receipt)&&files(fixture.root)==before);++exchanged;
+        }
+    }
+    std::cout<<"Review03 preparation: retry="<<recovered<<" cancel="<<cancelled<<" continued="<<continued<<" exchange="<<exchanged<<" (each /2), final-eml=2\n";
+    check(recovered==2&&cancelled==2&&continued==2&&exchanged==2);
+    Fixture fixture;gg::DraftReceipt receipt;
+    gg::Account selected(fixture.root/"Local",fixture.locator,[](const char* stage){
+        if(std::string(stage)=="after-dir-sync")throw gg::registry::Error(gg::registry::Code::Io);
+    });
+    bool uncertain=false;try{selected.createDraft(message(),&receipt);}catch(const gg::registry::Error& e){uncertain=e.code==gg::registry::Code::Uncertain;}
+    check(uncertain&&receipt.commitPossible()&&!receipt.preparationPending()&&files(fixture.root/"Local/草稿").size()==1);
+    bool denied=false;try{selected.recoverDraftPreparation(receipt);}catch(const gg::registry::Error& e){denied=e.code==gg::registry::Code::Reconfirm;}
+    check(denied&&bool(selected.confirmDraft(receipt))&&files(fixture.root/"Local/草稿").size()==1);
+}
+inline void draftConfirmationSyncMutation() {
+    int denied=0;
+    for(int phase=0;phase<4;++phase) {
+        Fixture fixture;gg::DraftReceipt receipt;
+        gg::Account selected(fixture.root/"Local",fixture.locator,[](const char* stage) {
+            if(std::string_view(stage)=="after-rename")throw gg::registry::Error(gg::registry::Code::Io);
+        });
+        bool uncertain=false;
+        try{selected.createDraft(message(),&receipt);}catch(const gg::registry::Error& error){uncertain=error.code==gg::registry::Code::Uncertain;}
+        const auto emls=mail::children(fixture.root/"Local/草稿",false);
+        check(uncertain&&receipt.commitPossible()&&emls.size()==1);
+        const auto content=mail::draft_detail::readFile(emls.front(),1024*1024);
+        struct stat file{};check(!::stat(emls.front().c_str(),&file));
+        if(phase) {
+            // A fixed old mtime makes even a same-size write observable without
+            // waiting for a filesystem timestamp tick.
+            const timespec times[2]{{0,UTIME_OMIT},{1,0}};
+            check(!::utimensat(AT_FDCWD,emls.front().c_str(),times,AT_SYMLINK_NOFOLLOW));
+            struct stat trigger{};
+            const auto triggerPath=phase==2?emls.front().parent_path():emls.front();
+            check(!::stat(triggerPath.c_str(),&trigger));
+            review_account_write_fsync::target=emls.front();review_account_write_fsync::device=trigger.st_dev;
+            review_account_write_fsync::inode=trigger.st_ino;review_account_write_fsync::append=phase==3;
+            review_account_write_fsync::changed=false;review_account_write_fsync::armed=true;
+        }
+        bool rejected=false,confirmed=false;
+        try{confirmed=bool(selected.confirmDraft(receipt));}catch(const gg::registry::Error& error){rejected=error.code==gg::registry::Code::Uncertain;}
+        review_account_write_fsync::armed=false;
+        struct stat after{};check(!::stat(emls.front().c_str(),&after)&&after.st_dev==file.st_dev&&after.st_ino==file.st_ino);
+        check(mail::children(emls.front().parent_path(),false).size()==1);
+        if(!phase)check(confirmed&&!rejected&&mail::draft_detail::readFile(emls.front(),1024*1024)==content);
+        else {
+            check(review_account_write_fsync::changed&&rejected&&!confirmed&&mail::draft_detail::readFile(emls.front(),1024*1024)!=content);
+            ++denied;
+        }
+    }
+    check(denied==3);
+    std::cout<<"Review03 receipt-sync: same-inode-file=reject same-inode-parent=reject size-change=reject normal=1 false-success=0 foreign-delete=0\n";
+}
+inline void run() {staleSelection();normalRetainedSelection();lockedTargetExchange();sidecarEntityExchange();draftFolderExchange();selectedDraftDirectoryExchange();missingLegacyDraftDirectory();lightweightReferences();draftResultConfirmation();rulesGenerationCollision();draftValidationBeforePreparation();draftPreparationRecovery();draftConfirmationSyncMutation();}
 }

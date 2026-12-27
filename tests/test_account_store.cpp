@@ -3,6 +3,7 @@
 #include "filestore.hpp"
 #include "account_write_review.hpp"
 #include "registry_review_cases.hpp"
+#include "atomic_registry_review.hpp"
 #include <QCoreApplication>
 #include <QJsonDocument>
 #include <QTemporaryDir>
@@ -90,7 +91,7 @@ void registrationAndManaged(){
     const auto y=b.config/"profiles"/fresh.profileId.toStdString();
     const auto accounts=strictObject(bytes(y/"accounts.json"));CHECK(accounts["revision"]==0&&accounts["accounts"].toArray().isEmpty());
     struct stat s{};for(const auto& p:{b.d(),b.config,y,fresh.drafts}){CHECK(!::stat(p.c_str(),&s)&&(s.st_mode&0777)==0700);}
-    for(const auto& p:{b.d()/"manifest.json",b.config/"installation.json",y/"binding.json",y/"accounts.json"})CHECK(!::stat(p.c_str(),&s)&&(s.st_mode&0777)==0600);
+    for(const auto& p:{b.d()/"manifest.json",b.config/"installation.json",y/"binding.json",y/"accounts.json",y/("managed-"+fresh.accountId.toStdString()+".json")})CHECK(!::stat(p.c_str(),&s)&&(s.st_mode&0777)==0600);
     CHECK(rejects([&]{restart->registerMailbox(fresh.accountId,0);})==Code::Conflict);
     fs::create_directories(fresh.account/"受信");
     for(const auto& box:restart->list())if(box.account==fresh.account)CHECK(box.needsReview&&!box.writable);
@@ -122,7 +123,7 @@ void interruptionRecovery(){
         const auto doc=manifest(b);const auto record=doc["mailboxes"].toArray().first().toObject();
         const auto a=record["accountId"].toString(),p=doc["profileId"].toString();auto restart=b.locator();
         if(managed||std::string(stop)!="after-binding"){CHECK(restart->view().needsReview);CHECK(rejects([&]{restart->registerMailbox(a,1);})==Code::Reconfirm);}
-        auto repaired=restart->registerMailbox(a,1,true);CHECK(repaired.accountId==a&&repaired.profileId==p&&repaired.writable);
+        auto repaired=restart->registerMailbox(restart->confirmMailbox(a,1));CHECK(repaired.accountId==a&&repaired.profileId==p&&repaired.writable);
         CHECK(manifest(b)["mailboxes"].toArray().size()==1&&restart->view().revision==1);
         auto twice=restart->registerMailbox(a,1,true);CHECK(twice.accountId==a&&twice.profileId==p);
     }
@@ -141,7 +142,7 @@ void interruptedManagedAppend(){
         CHECK(rejects([&]{restart->registerMailbox(local(*restart).accountId,2,true);})==Code::Reconfirm);
         CHECK(bytes(b.d()/"manifest.json")==stable);
         CHECK(rejects([&]{restart->registerMailbox(a,2);})==Code::Reconfirm);
-        auto recovered=restart->registerMailbox(a,2,true);CHECK(recovered.writable&&recovered.accountId==a&&restart->view().revision==2);
+        auto recovered=restart->registerMailbox(restart->confirmMailbox(a,2));CHECK(recovered.writable&&recovered.accountId==a&&restart->view().revision==2);
         CHECK(manifest(b)["mailboxes"].toArray().size()==2);
     }
 }
@@ -277,7 +278,7 @@ void permissionsLocksAndAtomicity(){
 }
 int main(int argc,char** argv){
     ::umask(0077);QCoreApplication app(argc,argv);
-    try{review_account_write::run();registry_review_cases::runAll();deterministicRuntime();observationAndCancel();registrationAndManaged();legacyHistoryAndUndo();interruptionRecovery();interruptedManagedAppend();changedEntities();invalidCandidates();strictJsonAndCorruption();schemaFailureMatrix();concurrentRegistration();changedDuringCommit();permissionsLocksAndAtomicity();}
+    try{review_account_write::run();registry_review_cases::runAll();atomic_registry_review::run();deterministicRuntime();observationAndCancel();registrationAndManaged();legacyHistoryAndUndo();interruptionRecovery();interruptedManagedAppend();changedEntities();invalidCandidates();strictJsonAndCorruption();schemaFailureMatrix();concurrentRegistration();changedDuringCommit();permissionsLocksAndAtomicity();}
     catch(int line){std::cerr<<"account_store failed at line "<<line<<'\n';return 1;}
     catch(const Error& e){std::cerr<<"account_store registry error category "<<int(e.code)<<'\n';return 1;}
     catch(...){std::cerr<<"account_store failed\n";return 1;}

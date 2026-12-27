@@ -1,4 +1,5 @@
 #include "draft.hpp"
+#include "atomic_draft_review.hpp"
 
 #include <cstdlib>
 #include <fstream>
@@ -147,7 +148,7 @@ void test() {
 } // namespace
 
 int main() {
-    try { test(); }
+    try { test(); atomic_draft_review::run(); }
     catch (...) { std::cerr << "draft tests failed\n"; return 1; }
     std::cout << "draft tests passed\n";
 }

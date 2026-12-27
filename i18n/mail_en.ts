@@ -1125,5 +1125,13 @@
             <source>保存先の実体が変更されています。現在の「%1 / 草稿」を新しい保存先として確認しますか？ 入力内容を保持して、本人の保存操作を待ちます。</source>
             <translation>The destination entity has changed. Confirm the current “%1 / Drafts” as the new destination? Your input will be retained until you choose Save.</translation>
         </message>
+        <message>
+            <source>保存先の準備中に失敗しました。草稿はまだ作成していません。入力内容を保持しています。「保存先を再確認」で同じ対象を確認して同期を完了してください。</source>
+            <translation>Destination preparation failed before any draft was created. Your input is retained. Use “Reconfirm destination” to verify the same target and complete synchronization.</translation>
+        </message>
+        <message>
+            <source>保存結果を確認する情報が不足しています。入力内容を読み取り専用で保持しています。重複を防ぐため保存と保存先変更を停止しています。取消で閉じることができます。</source>
+            <translation>There is insufficient information to verify the save result. Your input is retained as read-only. Saving and changing the destination are blocked to prevent duplicates. You can close with Cancel.</translation>
+        </message>
     </context>
 </TS>

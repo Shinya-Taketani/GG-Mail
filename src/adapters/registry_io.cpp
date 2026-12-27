@@ -116,20 +116,24 @@ Directory::Directory(const fs::path& path,bool create,bool privateLeaf):path_(pa
 Directory::Directory(Directory&& o) noexcept:fd_(o.fd_),path_(std::move(o.path_)),privateLeaf_(o.privateLeaf_),created_(o.created_){o.fd_=-1;}
 Directory& Directory::operator=(Directory&& o) noexcept {if(this!=&o){if(fd_>=0)::close(fd_);fd_=o.fd_;path_=std::move(o.path_);privateLeaf_=o.privateLeaf_;created_=o.created_;o.fd_=-1;}return *this;}
 Directory::~Directory(){if(fd_>=0)::close(fd_);}
+Directory Directory::duplicate() const {
+    Directory result(checkedDescriptor(::fcntl(fd_,F_DUPFD_CLOEXEC,0)),path_,privateLeaf_);result.created_=created_;return result;
+}
 Identity Directory::identity() const {struct stat s{};require(!::fstat(fd_,&s));return ident(s);}
 void Directory::check() const {Directory named(path_,false,privateLeaf_);require(named.identity()==identity(),Code::Reconfirm);}
-Directory Directory::child(const std::string& name,bool create) const {
-    component(name);check();
-    if(create){if(!::mkdirat(fd_,name.c_str(),0700))require(!::fsync(fd_),Code::Uncertain);else require(errno==EEXIST,Code::Permission);}
+Directory Directory::child(const std::string& name,bool create,const std::function<void(const Directory&)>& onCreated) const {
+    component(name);check();bool created=false;
+    if(create){if(!::mkdirat(fd_,name.c_str(),0700))created=true;else require(errno==EEXIST,Code::Permission);}
     int raw=checkedDescriptor(::openat(fd_,name.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
     Fd next(raw);struct stat s{};require(!::fstat(next.value,&s));directoryMode(s,true,::geteuid());
-    Directory out(next.value,path_/name,true);next.value=-1;return out;
+    Directory out(next.value,path_/name,true);next.value=-1;out.created_=created;
+    if(created){if(onCreated)onCreated(out);require(!::fsync(fd_),Code::Uncertain);check();out.check();}
+    return out;
 }
-Directory Directory::exclusiveChild(const std::string& name) const {
-    component(name);check();
-    require(!::mkdirat(fd_,name.c_str(),0700),Code::Conflict);
-    require(!::fsync(fd_),Code::Uncertain);
-    return child(name);
+Directory Directory::exclusiveChild(const std::string& name,const std::function<void(const Directory&)>& onCreated) const {
+    component(name);check();require(!::mkdirat(fd_,name.c_str(),0700),Code::Conflict);
+    auto out=child(name);out.created_=true;
+    if(onCreated)onCreated(out);require(!::fsync(fd_),Code::Uncertain);check();out.check();return out;
 }
 void Directory::publishChild(const Directory& staged,const std::string& finalName,const Checkpoint& hook) const {
     const auto temporary=staged.path().filename().native();component(temporary);component(finalName);
@@ -159,18 +163,42 @@ std::optional<QByteArray> Directory::read(const std::string& name) const {
 }
 void Directory::write(const std::string& name,const QJsonObject& object,const std::optional<QByteArray>& expected,const Checkpoint& hook) const {
     component(name);check();require(read(name)==expected,Code::Conflict);
+    std::optional<struct stat> original;
+    if(expected){struct stat status{};require(!::fstatat(fd_,name.c_str(),&status,AT_SYMLINK_NOFOLLOW),Code::Conflict);original=status;}
     const auto bytes=QJsonDocument(object).toJson(QJsonDocument::Compact)+'\n';require(bytes.size()<=4*1024*1024);
-    const auto tmp="."+newId().toStdString()+".tmp";
-    int raw=checkedDescriptor(::openat(fd_,tmp.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600));Fd file(raw);bool renamed=false;
-    auto point=[&](const char* s){if(hook)hook(s);};
+    const auto view=std::string_view(bytes.constData(),std::size_t(bytes.size()));
+    Fd file(checkedDescriptor(mail::draft_detail::anonymousFile(fd_)));bool renamed=false;
+    auto point=[&](const char* stage){if(hook)hook(stage);};
+    auto confirmed=[&]{require(mail::draft_detail::sameFileAt(fd_,name,file.value)&&mail::draft_detail::equalFileBytes(file.value,view),Code::Uncertain);};
+    auto publication=[&](int result,Code failure){if(result){if(errno==EIO){renamed=true;throw Error(Code::Uncertain);}throw Error(failure);}};
     try {
         require(!::fchmod(file.value,0600),Code::Permission);point("before-write");
         qsizetype offset=0;while(offset<bytes.size()){auto n=::write(file.value,bytes.constData()+offset,bytes.size()-offset);if(n<0&&errno==EINTR)continue;require(n>0,Code::Io);offset+=n;}
         point("before-file-sync");require(!::fsync(file.value),Code::Io);point("before-rename");check();require(read(name)==expected,Code::Conflict);
-        if(expected)require(!::renameat(fd_,tmp.c_str(),fd_,name.c_str()),Code::Io);
-        else require(!::renameat2(fd_,tmp.c_str(),fd_,name.c_str(),RENAME_NOREPLACE),Code::Conflict);
-        renamed=true;point("after-rename");point("before-dir-sync");require(!::fsync(fd_),Code::Uncertain);
-    }catch(...){if(!renamed)::unlinkat(fd_,tmp.c_str(),0);else throw Error(Code::Uncertain);throw;}
+        if(original){struct stat current{};require(!::fstatat(fd_,name.c_str(),&current,AT_SYMLINK_NOFOLLOW)&&
+            current.st_dev==original->st_dev&&current.st_ino==original->st_ino&&current.st_size==original->st_size&&
+            current.st_mtim.tv_sec==original->st_mtim.tv_sec&&current.st_mtim.tv_nsec==original->st_mtim.tv_nsec&&
+            current.st_ctim.tv_sec==original->st_ctim.tv_sec&&current.st_ctim.tv_nsec==original->st_ctim.tv_nsec,Code::Conflict);}
+        struct stat staged{};require(!::fstat(file.value,&staged)&&staged.st_nlink==0&&mail::draft_detail::equalFileBytes(file.value,view),Code::Conflict);
+        if(expected){
+            // Linux has no FD-to-existing-name compare-and-swap. Expose the
+            // source only after all injectable validation/CAS checkpoints. The
+            // write lock coordinates participating processes; an uncooperative
+            // same-UID process can still race this small link/rename interval.
+            const auto temporary="."+newId().toStdString()+".tmp";
+            require(!mail::draft_detail::linkFileAt(file.value,fd_,temporary),Code::Conflict);
+            require(mail::draft_detail::sameFileAt(fd_,temporary,file.value)&&mail::draft_detail::equalFileBytes(file.value,view),Code::Conflict);
+            publication(::renameat(fd_,temporary.c_str(),fd_,name.c_str()),Code::Io);
+        }else publication(mail::draft_detail::linkFileAt(file.value,fd_,name),Code::Conflict);
+        renamed=true;point("after-rename");confirmed();point("before-dir-sync");check();confirmed();
+        require(!::fsync(fd_),Code::Uncertain);point("after-dir-sync");check();confirmed();
+    }catch(...){
+        // Never unlink or restore a name whose current ownership is uncertain.
+        // An anonymous uncommitted inode disappears when its descriptor closes.
+        // A failed existing-file publication can leave a hidden source link for
+        // manual review; deleting it by name would race the competing actor.
+        if(renamed)throw Error(Code::Uncertain);throw;
+    }
 }
 WriteLock::WriteLock(const Directory& dir){
     dir.check();fd_=checkedDescriptor(::openat(dir.fd(),"write.lock",O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600));

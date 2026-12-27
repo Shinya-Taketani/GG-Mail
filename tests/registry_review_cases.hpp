@@ -16,7 +16,7 @@
 #include <unistd.h>
 #include <vector>
 
-// Regression cases for work 003 review findings 2--5. All paths are synthetic.
+// Regression cases for work 003 account-registry reviews. All paths are synthetic.
 namespace registry_review_cases {
 namespace fs = std::filesystem;
 using gg::registry::Code;
@@ -174,10 +174,10 @@ inline void interruptedLegacyRecoveryTarget(const std::string& only={}) {
         const auto originalManifest=bytes(f.profile()/"manifest.json"),installation=bytes(f.config/"installation.json");
         const auto doc=manifest(f);const auto accountId=doc["mailboxes"].toArray().first().toObject()["accountId"].toString();
         const auto profileId=doc["profileId"].toString();const auto y=f.config/"profiles"/profileId.toStdString();
-        exchange=true;
         const auto target=std::string(route)=="account"?accountId:candidate.token;
+        const auto confirmation=locator->confirmMailbox(target,1);exchange=true;
         std::optional<Code> failure;bool accepted=false;
-        try{locator->registerMailbox(target,1,true);accepted=true;}catch(const Error& error){failure=error.code;}
+        try{locator->registerMailbox(confirmation);accepted=true;}catch(const Error& error){failure=error.code;}
         bool wrongEntity=false;
         if(fs::exists(y/"binding.json")) {
             const auto binding=gg::registry::strictObject(bytes(y/"binding.json"));
@@ -193,7 +193,7 @@ inline void interruptedLegacyRecoveryTarget(const std::string& only={}) {
         GG_REGISTRY_REVIEW_CHECK(bytes(f.profile()/"manifest.json")==originalManifest&&bytes(f.config/"installation.json")==installation);
         // Explicitly reconfirming the original entity recovers the same P and A, without another row.
         exchange=false;fs::remove_all(f.root/"Local");fs::rename(held,f.root/"Local");
-        const auto restored=locator->registerMailbox(target,1,true);
+        const auto restored=locator->registerMailbox(locator->confirmMailbox(target,1));
         GG_REGISTRY_REVIEW_CHECK(restored.writable&&restored.accountId==accountId&&restored.profileId==profileId);
         GG_REGISTRY_REVIEW_CHECK(locator->view().revision==1&&manifest(f)["mailboxes"].toArray().size()==1);
         GG_REGISTRY_REVIEW_CHECK(bytes(f.profile()/"manifest.json")==originalManifest&&bytes(f.config/"installation.json")==installation);
@@ -201,6 +201,172 @@ inline void interruptedLegacyRecoveryTarget(const std::string& only={}) {
         GG_REGISTRY_REVIEW_CHECK(repeated.writable&&repeated.accountId==accountId&&repeated.profileId==profileId);
         GG_REGISTRY_REVIEW_CHECK(rejected([&]{restarted->registerMailbox(accountId,0,true);})==Code::Conflict);
     }
+}
+
+inline void recoveryConfirmationSnapshot() {
+    int scenarios=0,wrongBindings=0;std::map<std::string,int> perTiming;
+    for(const auto route:{"account","restarted-account","candidate"})for(const auto timing:{"before-call","before-lock","after-lock"}){
+        Fixture f;bool interrupted=false,armed=false,exchanged=false;const auto held=f.parent/"retained";
+        auto hook=[&](const char* stage){
+            if(!interrupted&&std::string(stage)=="after-manifest"){interrupted=true;throw Error(Code::Interrupted);}
+            if(armed&&!exchanged&&std::string(stage)==timing){fs::rename(f.root/"Local",held);fs::create_directories(f.root/"Local/受信");exchanged=true;}
+        };
+        auto locator=f.locator(hook);
+        {gg::Account original(f.root/"Local",locator);original.save(original.book());}
+        const auto candidate=local(*locator);const auto oldKey=tree(f.profile()/"accounts"/gg::hash(QByteArray("Local")).toStdString());
+        GG_REGISTRY_REVIEW_CHECK(rejected([&]{locator->registerMailbox(candidate.token,0);})==Code::Interrupted);
+        const auto doc=manifest(f);const auto a=doc["mailboxes"].toArray().first().toObject()["accountId"].toString();
+        const auto p=doc["profileId"].toString();const auto y=f.config/"profiles"/p.toStdString();
+        if(std::string(route)=="restarted-account")locator=f.locator(hook);
+        const auto selected=locator->resolve(f.root/"Local");
+        GG_REGISTRY_REVIEW_CHECK(selected.accountId==a&&selected.needsReview);
+        const auto token=std::string(route)=="candidate"?candidate.token:a;
+        const auto confirmation=locator->confirmMailbox(token,1);
+        const auto stable=bytes(f.profile()/"manifest.json"),installation=bytes(f.config/"installation.json");
+        armed=true;
+        if(std::string(timing)=="before-call"){fs::rename(f.root/"Local",held);fs::create_directories(f.root/"Local/受信");exchanged=true;locator->list();}
+        GG_REGISTRY_REVIEW_CHECK(rejected([&]{locator->registerMailbox(confirmation);})==Code::Reconfirm);
+        wrongBindings+=fs::exists(y/"binding.json");
+        GG_REGISTRY_REVIEW_CHECK(exchanged&&!fs::exists(y/"binding.json")&&!fs::exists(y/"accounts.json"));
+        GG_REGISTRY_REVIEW_CHECK(tree(f.profile()/"accounts"/gg::hash(QByteArray("Local")).toStdString())==oldKey);
+        GG_REGISTRY_REVIEW_CHECK(bytes(f.profile()/"manifest.json")==stable&&bytes(f.config/"installation.json")==installation&&managedAreaCount(f)==0);
+        // Reading the replacement afresh cannot renew evidence from the old confirmation.
+        locator->list();GG_REGISTRY_REVIEW_CHECK(rejected([&]{locator->registerMailbox(confirmation);})==Code::Reconfirm);
+        GG_REGISTRY_REVIEW_CHECK(rejected([&]{locator->registerMailbox(a,1,true);})==Code::Reconfirm);
+        armed=false;fs::remove_all(f.root/"Local");fs::rename(held,f.root/"Local");
+        const auto recovered=locator->registerMailbox(locator->confirmMailbox(a,1));
+        GG_REGISTRY_REVIEW_CHECK(recovered.writable&&recovered.profileId==p&&recovered.accountId==a);
+        GG_REGISTRY_REVIEW_CHECK(bytes(f.profile()/"manifest.json")==stable&&bytes(f.config/"installation.json")==installation&&manifest(f)["mailboxes"].toArray().size()==1);
+        ++scenarios;++perTiming[timing];
+    }
+    // A value from another target/root is not an authority for this profile.
+    Fixture left,right;bool paused=false;auto a=left.locator([&](const char* s){if(!paused&&std::string(s)=="after-manifest"){paused=true;throw Error(Code::Interrupted);}});
+    GG_REGISTRY_REVIEW_CHECK(rejected([&]{a->registerMailbox(local(*a).token,0);})==Code::Interrupted);
+    const auto selected=manifest(left)["mailboxes"].toArray().first().toObject()["accountId"].toString();
+    const auto evidence=a->confirmMailbox(selected,1);auto b=right.locator();
+    GG_REGISTRY_REVIEW_CHECK(rejected([&]{b->registerMailbox(evidence);})==Code::Conflict);
+    GG_REGISTRY_REVIEW_CHECK(!fs::exists(right.profile()/"manifest.json")&&!fs::exists(right.config));
+    GG_REGISTRY_REVIEW_CHECK(rejected([&]{a->confirmMailbox(selected,0);})==Code::Conflict);
+    const auto recovered=a->registerMailbox(evidence);const auto second=a->registerMailbox(a->newMailbox().token,1);
+    const auto stable=bytes(left.profile()/"manifest.json");
+    GG_REGISTRY_REVIEW_CHECK(rejected([&]{a->registerMailbox(evidence);})==Code::Conflict);
+    GG_REGISTRY_REVIEW_CHECK(second.accountId!=recovered.accountId&&bytes(left.profile()/"manifest.json")==stable);
+    std::cout<<"review03-2 exchange-cases="<<scenarios<<" wrongBinding="<<wrongBindings
+        <<" before-call="<<perTiming["before-call"]<<"/0 before-lock="<<perTiming["before-lock"]<<"/0 after-lock="<<perTiming["after-lock"]<<"/0 stale/wrong-target=denied\n";
+}
+
+inline void recoveryConfigurationSnapshot() {
+    int cases=0,wrongBindings=0;
+    for(bool replaceDirectory:{false,true})for(const auto boundary:{"before-call","before-lock","after-lock","writing-accounts"}){
+        Fixture f;bool interrupted=false,armed=false,changed=false;
+        const auto retained=f.parent/"retained-config",copy=f.parent/"copied-config";
+        Tree injectedOriginal,injectedReplacement;QByteArray installation;
+        auto inject=[&]{
+            if(replaceDirectory){
+                fs::copy(f.config,copy,fs::copy_options::recursive);fs::rename(f.config,retained);fs::rename(copy,f.config);
+                injectedOriginal=tree(retained);
+            }else{
+                const auto data=QJsonDocument(QJsonObject{{"format",1},{"installationId",gg::registry::newId()}}).toJson();
+                std::ofstream file(f.config/"installation.json",std::ios::binary);file.write(data.constData(),data.size());file.close();GG_REGISTRY_REVIEW_CHECK(bool(file));
+            }
+            changed=true;injectedReplacement=tree(f.config);
+        };
+        auto locator=f.locator([&](const char* stage){
+            if(!interrupted&&std::string(stage)=="after-manifest"){interrupted=true;throw Error(Code::Interrupted);}
+            if(armed&&!changed&&std::string(stage)==boundary)inject();
+        });
+        GG_REGISTRY_REVIEW_CHECK(rejected([&]{locator->registerMailbox(local(*locator).token,0);})==Code::Interrupted);
+        const auto doc=manifest(f);const auto a=doc["mailboxes"].toArray().first().toObject()["accountId"].toString(),p=doc["profileId"].toString();
+        const auto evidence=locator->confirmMailbox(a,1);installation=bytes(f.config/"installation.json");const auto stable=bytes(f.profile()/"manifest.json");
+        armed=true;if(std::string(boundary)=="before-call")inject();
+        GG_REGISTRY_REVIEW_CHECK(rejected([&]{locator->registerMailbox(evidence);})==Code::Reconfirm);
+        wrongBindings+=fs::exists(f.config/"profiles"/p.toStdString()/"binding.json");
+        GG_REGISTRY_REVIEW_CHECK(changed&&!fs::exists(f.config/"profiles"/p.toStdString()/"accounts.json")&&!fs::exists(f.config/"profiles"/p.toStdString()/"binding.json"));
+        GG_REGISTRY_REVIEW_CHECK(tree(f.config)==injectedReplacement&&bytes(f.profile()/"manifest.json")==stable);
+        if(replaceDirectory){
+            GG_REGISTRY_REVIEW_CHECK(tree(retained)==injectedOriginal&&!fs::exists(retained/"profiles"/p.toStdString()/"binding.json"));
+            fs::remove_all(f.config);fs::rename(retained,f.config);
+        }else{
+            std::ofstream file(f.config/"installation.json",std::ios::binary);file.write(installation.constData(),installation.size());file.close();GG_REGISTRY_REVIEW_CHECK(bool(file));
+        }
+        armed=false;const auto recovered=locator->registerMailbox(locator->confirmMailbox(a,1));
+        GG_REGISTRY_REVIEW_CHECK(recovered.writable&&recovered.accountId==a&&recovered.profileId==p&&bytes(f.config/"installation.json")==installation&&bytes(f.profile()/"manifest.json")==stable);
+        ++cases;
+    }
+    std::cout<<"review03-2 config-or-I-exchanges="<<cases<<" wrongBinding="<<wrongBindings<<" before-call/before-lock/after-lock/commit=2/2/2/2\n";
+}
+
+inline void renamedCandidateTokens() {
+    int conditions=0;
+    for(const auto scenario:{"rename","recreate-old","rename-back","same-name-replacement"}){
+        Fixture f;auto locator=f.locator();const auto original=local(*locator);
+        GG_REGISTRY_REVIEW_CHECK(local(*locator).token==original.token);
+        const auto originalTree=tree(f.root/"Local");const auto retained=f.root/"Retained";
+        fs::rename(f.root/"Local",retained);
+        auto named=[&](const std::string& name){for(const auto& m:locator->list())if(m.legacyName==std::optional<std::string>(name))return m;throw InvariantFailure(__LINE__);};
+        if(std::string(scenario)=="recreate-old")fs::create_directories(f.root/"Local/受信");
+        if(std::string(scenario)=="same-name-replacement"){
+            fs::rename(retained,f.parent/"retained");fs::create_directories(f.root/"Local/受信");
+        }
+        Mailbox chosen;
+        if(std::string(scenario)=="same-name-replacement")chosen=named("Local");
+        else {
+            const auto renamed=named("Retained");GG_REGISTRY_REVIEW_CHECK(renamed.token!=original.token&&named("Retained").token==renamed.token);
+            if(std::string(scenario)=="rename-back"){
+                fs::rename(retained,f.root/"Local");chosen=named("Local");
+                const auto oldCode=rejected([&]{locator->registerMailbox(renamed.token,0);});GG_REGISTRY_REVIEW_CHECK(oldCode==Code::Conflict||oldCode==Code::Reconfirm);
+            }else chosen=renamed;
+        }
+        GG_REGISTRY_REVIEW_CHECK(chosen.token!=original.token&&chosen.writable&&!chosen.needsReview);
+        const auto oldCode=rejected([&]{locator->registerMailbox(original.token,0);});GG_REGISTRY_REVIEW_CHECK(oldCode==Code::Conflict||oldCode==Code::Reconfirm);
+        const auto registered=locator->registerMailbox(chosen.token,0);
+        GG_REGISTRY_REVIEW_CHECK(registered.writable&&registered.legacyName==chosen.legacyName&&registered.base==f.profile()/"accounts"/gg::hash(QByteArray::fromStdString(*chosen.legacyName)).toStdString());
+        GG_REGISTRY_REVIEW_CHECK(locator->view().revision==1&&manifest(f)["mailboxes"].toArray().size()==1);
+        const auto stable=bytes(f.profile()/"manifest.json");
+        GG_REGISTRY_REVIEW_CHECK(rejected([&]{locator->registerMailbox(chosen.token,0);})==Code::Conflict);
+        const auto repeated=locator->registerMailbox(chosen.token,1);
+        GG_REGISTRY_REVIEW_CHECK(repeated.accountId==registered.accountId&&bytes(f.profile()/"manifest.json")==stable);
+        const auto proof=locator->confirmMailbox(registered.accountId,1);
+        // Observation of a registered rename preserves quarantine, including a
+        // confirmation captured before the rename (combined findings 8 and 2).
+        const auto held=f.parent/"registered-held";fs::rename(registered.account,held);fs::create_directories(registered.account/"受信");locator->list();
+        GG_REGISTRY_REVIEW_CHECK(rejected([&]{locator->registerMailbox(proof);})==Code::Reconfirm);
+        GG_REGISTRY_REVIEW_CHECK(locator->resolve(registered.account).needsReview);
+        if(std::string(scenario)!="same-name-replacement")GG_REGISTRY_REVIEW_CHECK(tree(held)==originalTree);
+        else GG_REGISTRY_REVIEW_CHECK(tree(f.parent/"retained")==originalTree);
+        GG_REGISTRY_REVIEW_CHECK(bytes(f.profile()/"manifest.json")==stable);++conditions;
+    }
+    Fixture pending;bool stopped=false;auto reserved=pending.locator([&](const char* stage){
+        if(!stopped&&std::string(stage)=="after-manifest"){stopped=true;throw Error(Code::Interrupted);}});
+    const auto original=local(*reserved);GG_REGISTRY_REVIEW_CHECK(rejected([&]{reserved->registerMailbox(original.token,0);})==Code::Interrupted);
+    const auto doc=manifest(pending);const auto a=doc["mailboxes"].toArray().first().toObject()["accountId"].toString();
+    const auto p=doc["profileId"].toString();const auto evidence=reserved->confirmMailbox(a,1);
+    const auto manifestBefore=bytes(pending.profile()/"manifest.json"),installation=bytes(pending.config/"installation.json");
+    fs::rename(pending.root/"Local",pending.root/"Retained");fs::create_directories(pending.root/"Local/受信");
+    Mailbox renamed;for(const auto& m:reserved->list())if(m.legacyName==std::optional<std::string>("Retained"))renamed=m;
+    GG_REGISTRY_REVIEW_CHECK(renamed.token!=original.token&&renamed.needsReview&&!renamed.writable);
+    GG_REGISTRY_REVIEW_CHECK(rejected([&]{reserved->registerMailbox(original.token,1);})==Code::Conflict);
+    GG_REGISTRY_REVIEW_CHECK(rejected([&]{reserved->registerMailbox(renamed.token,1);})==Code::Reconfirm);
+    GG_REGISTRY_REVIEW_CHECK(rejected([&]{reserved->registerMailbox(evidence);})==Code::Reconfirm);
+    GG_REGISTRY_REVIEW_CHECK(!fs::exists(pending.profile()/"accounts"/gg::hash(QByteArray("Retained")).toStdString()));
+    GG_REGISTRY_REVIEW_CHECK(!fs::exists(pending.config/"profiles"/p.toStdString()/"binding.json"));
+    fs::remove_all(pending.root/"Local");fs::rename(pending.root/"Retained",pending.root/"Local");
+    const auto recovered=reserved->registerMailbox(reserved->confirmMailbox(a,1));
+    GG_REGISTRY_REVIEW_CHECK(recovered.accountId==a&&recovered.profileId==p&&recovered.writable);
+    GG_REGISTRY_REVIEW_CHECK(bytes(pending.profile()/"manifest.json")==manifestBefore&&bytes(pending.config/"installation.json")==installation);
+    Fixture concurrent;auto locator=concurrent.locator();const auto old=local(*locator);
+    fs::rename(concurrent.root/"Local",concurrent.root/"Retained");const auto candidate=locator->list().front();
+    GG_REGISTRY_REVIEW_CHECK(candidate.token!=old.token);
+    std::promise<void> release;const auto gate=release.get_future().share();
+    auto attempt=[&]{gate.wait();try{return std::pair<int,QString>{0,locator->registerMailbox(candidate.token,0).accountId};}
+        catch(const Error& e){return std::pair<int,QString>{int(e.code)+1,{}};}};
+    auto first=std::async(std::launch::async,attempt),second=std::async(std::launch::async,attempt);release.set_value();
+    const auto one=first.get(),two=second.get();
+    GG_REGISTRY_REVIEW_CHECK((one.first==0&&two.first==int(Code::Conflict)+1)||(two.first==0&&one.first==int(Code::Conflict)+1));
+    const auto concurrentId=one.first==0?one.second:two.second;const auto stable=bytes(concurrent.profile()/"manifest.json");
+    GG_REGISTRY_REVIEW_CHECK(locator->registerMailbox(candidate.token,1).accountId==concurrentId&&manifest(concurrent)["mailboxes"].toArray().size()==1);
+    GG_REGISTRY_REVIEW_CHECK(rejected([&]{locator->registerMailbox(old.token,1);})==Code::Conflict&&bytes(concurrent.profile()/"manifest.json")==stable);
+    std::cout<<"review03-8 rename-cases="<<conditions<<" parallel=1 reserved-interruption=1 newToken=registered oldToken=denied duplicateA=0\n";
 }
 
 inline fs::path installationStaging(const Fixture& f) {
@@ -307,26 +473,104 @@ inline void transientDescriptorExhaustion() {
 }
 
 inline void newManagedInjectedAreaIsProtected() {
-    Fixture f;bool injected=false;fs::path base,drafts;Tree injectedTree;
-    const auto originalMail=tree(f.root/"Local");
-    auto locator=f.locator([&](const char* stage){if(!injected&&std::string(stage)=="after-manifest"){
-        injected=true;const auto doc=manifest(f);
-        const auto accountId=doc["mailboxes"].toArray().first().toObject()["accountId"].toString();
-        base=f.profile()/"accounts"/accountId.toStdString();drafts=base/"drafts";
-        gg::registry::io::Directory foreign(drafts,true,true);
-        {std::ofstream marker(drafts/"synthetic-marker.txt",std::ios::binary);marker<<"Synthetic unconfirmed entity";GG_REGISTRY_REVIEW_CHECK(bool(marker));}
-        injectedTree=tree(base);
-    }});
-    const auto candidate=locator->newMailbox();
-    GG_REGISTRY_REVIEW_CHECK(rejected([&]{locator->registerMailbox(candidate.token,0);})==Code::Reconfirm);
-    GG_REGISTRY_REVIEW_CHECK(injected&&tree(base)==injectedTree&&tree(f.root/"Local")==originalMail);
-    const auto doc=manifest(f);const auto accountId=doc["mailboxes"].toArray().first().toObject()["accountId"].toString();
-    const auto profileId=doc["profileId"].toString();const auto y=f.config/"profiles"/profileId.toStdString();
-    GG_REGISTRY_REVIEW_CHECK(!fs::exists(y/"accounts.json")&&!fs::exists(y/"binding.json"));
-    const auto protectedTarget=locator->resolve(f.root/accountId.toStdString());
-    GG_REGISTRY_REVIEW_CHECK(protectedTarget.registered&&protectedTarget.needsReview&&!protectedTarget.writable);
-    GG_REGISTRY_REVIEW_CHECK(rejected([&]{gg::Account abnormal(protectedTarget.account,locator);mail::Message message;message.body="Synthetic denied managed";abnormal.createDraft(message);})==Code::Reconfirm);
-    GG_REGISTRY_REVIEW_CHECK(tree(base)==injectedTree&&doc["revision"]==1&&doc["mailboxes"].toArray().size()==1);
+    int rejectedTargets=0,wrongDrafts=0,deniedRules=0;
+    for(bool append:{false,true})for(const auto boundary:{"after-manifest","after-binding"}) {
+        Fixture f;const auto originalMail=tree(f.root/"Local");
+        if(append){auto initial=f.locator();initial->registerMailbox(local(*initial).token,0);}
+        bool injected=false;fs::path base;Tree injectedTree;
+        auto locator=f.locator([&](const char* stage){if(!injected&&std::string(stage)==boundary){
+            injected=true;const auto doc=manifest(f);const auto a=doc["mailboxes"].toArray().last().toObject()["accountId"].toString();
+            base=f.profile()/"accounts"/a.toStdString();fs::create_directories(base/"drafts");
+            {std::ofstream file(base/"drafts/marker.txt",std::ios::binary);file<<"Synthetic external marker";GG_REGISTRY_REVIEW_CHECK(bool(file));}
+            injectedTree=tree(base);
+        }});
+        const auto candidate=locator->newMailbox();
+        const auto code=rejected([&]{locator->registerMailbox(candidate.token,append?1:0);});
+        GG_REGISTRY_REVIEW_CHECK(code==Code::Reconfirm||code==Code::Conflict);
+        GG_REGISTRY_REVIEW_CHECK(injected&&tree(base)==injectedTree&&tree(f.root/"Local")==originalMail);
+        const auto doc=manifest(f);const auto accountId=doc["mailboxes"].toArray().last().toObject()["accountId"].toString();
+        const auto profileId=doc["profileId"].toString();const auto y=f.config/"profiles"/profileId.toStdString();
+        GG_REGISTRY_REVIEW_CHECK(doc["revision"]==(append?2:1)&&doc["mailboxes"].toArray().size()==(append?2:1));
+        if(!append&&std::string(boundary)=="after-manifest")GG_REGISTRY_REVIEW_CHECK(!fs::exists(y/"accounts.json")&&!fs::exists(y/"binding.json"));
+        const auto stableManifest=bytes(f.profile()/"manifest.json");const auto originalLocator=locator;
+        for(int fresh=0;fresh<2;++fresh){
+            if(fresh)locator=f.locator();
+            const auto target=locator->resolve(f.root/accountId.toStdString());
+            GG_REGISTRY_REVIEW_CHECK(target.registered&&target.needsReview&&!target.writable);++rejectedTargets;
+            bool saved=false;std::optional<Code> failure;
+            try{gg::Account abnormal(target.account,locator);mail::Message message;message.body="Synthetic denied managed";abnormal.createDraft(message);saved=true;}
+            catch(const Error& e){failure=e.code;}
+            wrongDrafts+=saved;GG_REGISTRY_REVIEW_CHECK(!saved&&failure==Code::Reconfirm);
+            GG_REGISTRY_REVIEW_CHECK(rejected([&]{gg::Account abnormal(target.account,locator);abnormal.save(abnormal.book());})==Code::Reconfirm);++deniedRules;
+            GG_REGISTRY_REVIEW_CHECK(rejected([&]{locator->registerMailbox(accountId,append?2:1,true);})==Code::Reconfirm);
+            GG_REGISTRY_REVIEW_CHECK(tree(base)==injectedTree&&bytes(f.profile()/"manifest.json")==stableManifest);
+        }
+        GG_REGISTRY_REVIEW_CHECK(!fs::exists(y/("managed-"+accountId.toStdString()+".json")));
+        // The original candidate alias cannot bypass the explicit confirmation.
+        GG_REGISTRY_REVIEW_CHECK(rejected([&]{originalLocator->registerMailbox(candidate.token,append?2:1,true);})==Code::Reconfirm);
+        GG_REGISTRY_REVIEW_CHECK(tree(base)==injectedTree&&bytes(f.profile()/"manifest.json")==stableManifest);
+        if(append){
+            gg::Account normal(f.root/"Local",locator);mail::Message message;message.body="Synthetic healthy existing";
+            const auto file=normal.createDraft(message);GG_REGISTRY_REVIEW_CHECK(mail::readDraft(file).body==message.body);
+        }
+    }
+    std::cout<<"review03-1 protected="<<rejectedTargets<<"/8 wrongEML="<<wrongDrafts<<" rules-denied="<<deniedRules<<"/8 unconfirmed-replay=denied\n";
+}
+
+inline void managedCompletionRecovery() {
+    const std::vector<std::string> stages={"before-managed-area-sync","after-managed-area-sync","writing-managed-completion","before-write","before-file-sync","before-rename","after-rename","before-dir-sync","after-dir-sync","after-managed-completion"};
+    int checked=0;
+    for(const auto& stage:stages){
+        Fixture f;bool completion=false,interrupted=false;
+        auto locator=f.locator([&](const char* point){
+            const std::string name=point;if(name=="writing-managed-completion")completion=true;
+            const bool areaStage=stage=="before-managed-area-sync"||stage=="after-managed-area-sync";
+            if(!interrupted&&name==stage&&(areaStage||completion)){interrupted=true;throw Error(Code::Interrupted);}
+        });
+        const auto candidate=locator->newMailbox();const auto failure=rejected([&]{locator->registerMailbox(candidate.token,0);});
+        const bool renamed=stage=="after-rename"||stage=="before-dir-sync"||stage=="after-dir-sync";
+        GG_REGISTRY_REVIEW_CHECK(interrupted&&failure==(renamed?Code::Uncertain:Code::Interrupted));
+        const auto doc=manifest(f);const auto stable=bytes(f.profile()/"manifest.json"),installation=bytes(f.config/"installation.json");
+        const auto a=doc["mailboxes"].toArray().first().toObject()["accountId"].toString(),p=doc["profileId"].toString();
+        auto restart=f.locator();const auto before=restart->resolve(f.root/a.toStdString());
+        const bool completed=renamed||stage=="after-managed-completion";
+        GG_REGISTRY_REVIEW_CHECK(before.writable==completed&&before.needsReview==!completed);
+        if(!completed)GG_REGISTRY_REVIEW_CHECK(rejected([&]{restart->registerMailbox(a,1,true);})==Code::Reconfirm);
+        const auto recovered=restart->registerMailbox(restart->confirmMailbox(a,1));
+        GG_REGISTRY_REVIEW_CHECK(recovered.writable&&recovered.accountId==a&&recovered.profileId==p);
+        GG_REGISTRY_REVIEW_CHECK(bytes(f.profile()/"manifest.json")==stable&&bytes(f.config/"installation.json")==installation);
+        GG_REGISTRY_REVIEW_CHECK(restart->view().revision==1&&manifest(f)["mailboxes"].toArray().size()==1);
+        ++checked;
+    }
+    // Earlier application versions have no proof. They are not trusted en masse:
+    // only this explicitly confirmed exact target may receive a completion proof.
+    Fixture old;auto locator=old.locator();const auto created=locator->registerMailbox(locator->newMailbox().token,0);
+    {gg::Account account(created.account,locator);mail::Message message;message.body="Synthetic existing proofless data";account.createDraft(message);account.save(account.book());}
+    const auto proof=old.config/"profiles"/created.profileId.toStdString()/("managed-"+created.accountId.toStdString()+".json");
+    fs::remove(proof);const auto protectedTree=tree(created.base);const auto stable=bytes(old.profile()/"manifest.json");
+    auto restart=old.locator();GG_REGISTRY_REVIEW_CHECK(restart->resolve(created.account).needsReview);
+    GG_REGISTRY_REVIEW_CHECK(rejected([&]{restart->registerMailbox(created.accountId,1,true);})==Code::Reconfirm);
+    const auto adopted=restart->registerMailbox(restart->confirmMailbox(created.accountId,1));
+    GG_REGISTRY_REVIEW_CHECK(adopted.writable&&tree(created.base)==protectedTree&&bytes(old.profile()/"manifest.json")==stable);
+    const auto goodProof=bytes(proof);auto corrupt=gg::registry::strictObject(goodProof);corrupt["unknown"]=true;
+    {std::ofstream file(proof,std::ios::binary);const auto data=QJsonDocument(corrupt).toJson();file.write(data.constData(),data.size());}
+    const auto badProof=bytes(proof);restart=old.locator();GG_REGISTRY_REVIEW_CHECK(restart->resolve(created.account).needsReview);
+    GG_REGISTRY_REVIEW_CHECK(rejected([&]{restart->registerMailbox(restart->confirmMailbox(created.accountId,1));})==Code::Invalid);
+    GG_REGISTRY_REVIEW_CHECK(bytes(proof)==badProof&&tree(created.base)==protectedTree);
+    for(bool replaceBase:{false,true}){
+        Fixture f;auto loc=f.locator();const auto selected=loc->registerMailbox(loc->newMailbox().token,0);
+        const auto target=replaceBase?selected.base:selected.drafts,held=f.parent/"retained";
+        const auto evidence=loc->confirmMailbox(selected.accountId,1);fs::rename(target,held);fs::create_directory(target);
+        const auto injectedTree=tree(target),oldTree=tree(held);
+        for(int fresh=0;fresh<2;++fresh){
+            if(fresh)loc=f.locator();const auto isolated=loc->resolve(selected.account);
+            GG_REGISTRY_REVIEW_CHECK(isolated.needsReview&&!isolated.writable);
+            GG_REGISTRY_REVIEW_CHECK(rejected([&]{gg::Account account(selected.account,loc);mail::Message message;message.body="Denied exchanged proof";account.createDraft(message);})==Code::Reconfirm);
+            GG_REGISTRY_REVIEW_CHECK(rejected([&]{loc->registerMailbox(evidence);})==Code::Reconfirm);
+            GG_REGISTRY_REVIEW_CHECK(tree(target)==injectedTree&&tree(held)==oldTree);
+        }
+    }
+    std::cout<<"review03-1 completion-boundaries="<<checked<<" old-proofless=explicit-only strict-proof=denied proof-identity=4/4\n";
 }
 
 inline void initialInstallationBoundaries(const std::string& only={}) {
@@ -402,7 +646,7 @@ inline void registrationWriteBoundaries() {
             GG_REGISTRY_REVIEW_CHECK(fs::exists(y/"accounts.json")== (file>2||(file==2&&renamed)));
             GG_REGISTRY_REVIEW_CHECK(fs::exists(y/"binding.json")== (file==3&&renamed));
         }
-        auto restarted=f.locator();const auto selected=restarted->registerMailbox(hasManifest?accountId:local(*restarted).token,hasManifest?1:0,true);
+        auto restarted=f.locator();const auto selected=hasManifest?restarted->registerMailbox(restarted->confirmMailbox(accountId,1)):restarted->registerMailbox(local(*restarted).token,0,true);
         GG_REGISTRY_REVIEW_CHECK(selected.writable&&selected.registered&&restarted->view().revision==1&&manifest(f)["mailboxes"].toArray().size()==1);
         if(hasManifest)GG_REGISTRY_REVIEW_CHECK(selected.accountId==accountId&&selected.profileId==profileId&&bytes(f.profile()/"manifest.json")==confirmedManifest);
         if(!confirmedInstallation.isEmpty())GG_REGISTRY_REVIEW_CHECK(bytes(installation)==confirmedInstallation);
@@ -464,7 +708,7 @@ inline void candidateAfterManifestInterruption() {
     try{const auto repeated=locator->registerMailbox(candidate.token,1,true);GG_REGISTRY_REVIEW_CHECK(repeated.accountId==committedId);}
     catch(const Error& error){GG_REGISTRY_REVIEW_CHECK(error.code==Code::Conflict||error.code==Code::Reconfirm);}
     GG_REGISTRY_REVIEW_CHECK(bytes(f.profile()/"manifest.json")==stable&&manifest(f)["mailboxes"].toArray().size()==1&&locator->view().revision==1);
-    const auto recovered=locator->registerMailbox(committedId,1,true);
+    const auto recovered=locator->registerMailbox(locator->confirmMailbox(committedId,1));
     GG_REGISTRY_REVIEW_CHECK(recovered.writable&&recovered.accountId==committedId&&managedAreaCount(f)==1);
     try{const auto repeated=locator->registerMailbox(candidate.token,1,true);GG_REGISTRY_REVIEW_CHECK(repeated.accountId==committedId);}
     catch(const Error& error){GG_REGISTRY_REVIEW_CHECK(error.code==Code::Conflict||error.code==Code::Reconfirm);}
@@ -521,12 +765,16 @@ inline void run(const std::string& name) {
         else if(name=="isolatedChangedLegacy")isolatedChangedLegacy();
         else if(name.starts_with("isolatedChangedLegacy/"))isolatedChangedLegacy(name.substr(std::string("isolatedChangedLegacy/").size()));
         else if(name=="interruptedLegacyRecoveryTarget")interruptedLegacyRecoveryTarget();
+        else if(name=="recoveryConfirmationSnapshot")recoveryConfirmationSnapshot();
+        else if(name=="recoveryConfigurationSnapshot")recoveryConfigurationSnapshot();
+        else if(name=="renamedCandidateTokens")renamedCandidateTokens();
         else if(name.starts_with("interruptedLegacyRecoveryTarget/"))interruptedLegacyRecoveryTarget(name.substr(std::string("interruptedLegacyRecoveryTarget/").size()));
         else if(name=="installationPublicationIdentity")installationPublicationIdentity();
         else if(name.starts_with("installationPublicationIdentity/"))installationPublicationIdentity(name.substr(std::string("installationPublicationIdentity/").size()));
         else if(name=="installationParentSyncFailure")installationParentSyncFailure();
         else if(name=="transientDescriptorExhaustion")transientDescriptorExhaustion();
         else if(name=="newManagedInjectedAreaIsProtected")newManagedInjectedAreaIsProtected();
+        else if(name=="managedCompletionRecovery")managedCompletionRecovery();
         else if(name=="initialInstallationBoundaries")initialInstallationBoundaries();
         else if(name.starts_with("initialInstallationBoundary/"))initialInstallationBoundaries(name.substr(std::string("initialInstallationBoundary/").size()));
         else if(name=="missingInstallationIsProtected")missingInstallationIsProtected();
@@ -545,7 +793,7 @@ inline void run(const std::string& name) {
     catch(const std::exception&){std::cerr<<"registry review "<<name<<" non-registry exception\n";throw;}
 }
 inline void runAll() {
-    for(const auto* name:{"isolatedInvalidCandidate","isolatedChangedLegacy","interruptedLegacyRecoveryTarget","installationPublicationIdentity","installationParentSyncFailure","transientDescriptorExhaustion","newManagedInjectedAreaIsProtected","initialInstallationBoundaries","missingInstallationIsProtected","registrationWriteBoundaries","initialInstallationPublication","competingInstallationPublication","sameNewCandidateIsConsumed","candidateAfterManifestInterruption","candidateBeforeManifestCanRetry","sameCandidateConcurrentRegistration","unassignedDraftResolution","legacyAndManagedDraftResolution"})run(name);
+    for(const auto* name:{"isolatedInvalidCandidate","isolatedChangedLegacy","interruptedLegacyRecoveryTarget","recoveryConfirmationSnapshot","recoveryConfigurationSnapshot","renamedCandidateTokens","installationPublicationIdentity","installationParentSyncFailure","transientDescriptorExhaustion","newManagedInjectedAreaIsProtected","managedCompletionRecovery","initialInstallationBoundaries","missingInstallationIsProtected","registrationWriteBoundaries","initialInstallationPublication","competingInstallationPublication","sameNewCandidateIsConsumed","candidateAfterManifestInterruption","candidateBeforeManifestCanRetry","sameCandidateConcurrentRegistration","unassignedDraftResolution","legacyAndManagedDraftResolution"})run(name);
 }
 #undef GG_REGISTRY_REVIEW_CHECK
 }

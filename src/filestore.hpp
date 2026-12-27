@@ -57,6 +57,8 @@ class DraftReceipt {
 public:
     bool available() const {return bool(state_);}
     explicit operator bool() const {return available();}
+    bool preparationPending() const;
+    bool commitPossible() const;
 };
 
 // Per-account, database-free sidecars. Reading or simulating never initializes storage.
@@ -86,6 +88,8 @@ public:
     // A missing file after an observed rename is uncertain, never permission to
     // retry. Only an operation known not to have renamed may return nullopt.
     std::optional<fs::path> confirmDraft(const DraftReceipt&) const;
+    void recoverDraftPreparation(DraftReceipt&) const;
+    std::optional<AccountReference> draftReference(const DraftReceipt&) const;
     Obj book(QString version={}) const;
     QStringList history() const;
     void save(Obj book) const;

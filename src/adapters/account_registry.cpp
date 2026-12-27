@@ -126,11 +126,21 @@ struct StorageLocator::Impl {
         if(rejected)for(const auto& m:s.boxes)if(m.legacyName&&!seen.contains(m.accountId))rejected->insert(m.accountId);
         require(rejected||incomplete||seen.size()==count,Code::Reconfirm);return seen.size()==count;
     }
+    std::string completionName(const QString& a) const {return "managed-"+str(a)+".json";}
     bool managedReady(const Snapshot& s,QSet<QString>* rejected=nullptr) const {
         bool ready=true;
         for(const auto& m:s.boxes)if(m.managed()){
-            try{require(present(m.drafts),Code::Reconfirm);io::Directory check(m.drafts,false,true);}
-            catch(const Error& e){
+            try{
+                const auto bytes=read(config/"profiles"/str(s.view.profileId)/completionName(m.accountId));
+                require(bytes.has_value(),Code::Reconfirm);const auto o=strictObject(*bytes);
+                keys(o,{"format","installationId","profileId","accountId","root","base","drafts"});
+                require(integer(o["format"],1)==1&&id(o["installationId"])==installation()&&
+                    id(o["profileId"])==s.view.profileId&&id(o["accountId"])==m.accountId);
+                for(const auto name:{"root","base","drafts"})require(o[name].isObject());
+                require(identityFrom(o["root"].toObject())==initial,Code::Reconfirm);
+                require(io::Directory(m.base,false,true).identity()==identityFrom(o["base"].toObject()),Code::Reconfirm);
+                require(io::Directory(m.drafts,false,true).identity()==identityFrom(o["drafts"].toObject()),Code::Reconfirm);
+            }catch(const Error& e){
                 if(!rejected){if(e.code==Code::Reconfirm)return false;throw;}
                 if(e.code!=Code::Permission&&e.code!=Code::Reconfirm)throw;
                 rejected->insert(m.accountId);ready=false;
@@ -140,8 +150,14 @@ struct StorageLocator::Impl {
     void bound(const Snapshot& s,QSet<QString>& rejected,std::map<QString,Identity>* expected=nullptr) const {
         const auto i=installation();accounts(s,i);binding(s,i,false,expected,&rejected);managedReady(s,&rejected);
     }
+    void eraseCandidate(std::map<QString,Candidate>::iterator it) const {
+        const auto key=it->second.identity.device+":"+it->second.identity.inode;
+        if(const auto t=tokens.find(key);t!=tokens.end()&&t->second==it->first)tokens.erase(t);
+        candidates.erase(it);
+    }
     std::vector<Mailbox> candidatesList(bool review) const {
         checkRoot();std::vector<Mailbox> out;std::map<QString,int> names,identities;
+        std::map<QString,QString> observed;QSet<QString> alive;
         for(const auto& path:mail::children(root,true)){
             const auto name=path.filename().native();if(!legacyName(name))continue;
             ++names[normalized(name)];auto m=make({}, {},name);
@@ -152,13 +168,25 @@ struct StorageLocator::Impl {
                 auto [token,inserted]=rejectedTokens.try_emplace(name);if(inserted)token->second=issue();
                 m.token=token->second;m.needsReview=true;out.push_back(m);continue;
             }
+            rejectedTokens.erase(name);
+            // A token describes both the observed name and inode. Once a rename,
+            // replacement, or disappearance is observed it must never revive.
+            for(auto it=candidates.begin();it!=candidates.end();){
+                const bool changed=it->second.name&&
+                    ((it->second.name==std::optional<std::string>(name)&&it->second.identity!=entity)||
+                     (it->second.identity==entity&&it->second.name!=std::optional<std::string>(name)));
+                if(changed){auto old=it++;eraseCandidate(old);}else ++it;
+            }
             const auto key=entity.device+":"+entity.inode;
             auto token=tokens.find(key);if(token==tokens.end())token=tokens.emplace(key,issue()).first;
             candidates.emplace(token->second,Candidate{name,entity,{}});m.token=token->second;m.writable=mail::managed(root)&&!review;m.needsReview=review;
-            ++identities[key];out.push_back(m);
+            alive.insert(m.token);observed.emplace(m.token,key);++identities[key];out.push_back(m);
         }
-        for(auto& m:out){auto found=candidates.find(m.token);
-            const bool shared=found!=candidates.end()&&identities[found->second.identity.device+":"+found->second.identity.inode]>1;
+        for(auto it=candidates.begin();it!=candidates.end();){
+            if(it->second.name&&!alive.contains(it->first)){auto old=it++;eraseCandidate(old);}else ++it;
+        }
+        for(auto& m:out){const auto found=observed.find(m.token);
+            const bool shared=found!=observed.end()&&identities[found->second]>1;
             if(names[normalized(*m.legacyName)]>1||shared){m.needsReview=true;m.writable=false;}}
         return out;
     }
@@ -218,23 +246,65 @@ Mailbox StorageLocator::resolve(const fs::path& account) const {
     for(auto m:boxes)if(m.account==account){require(!result,Code::Reconfirm);result=m;}
     require(result.has_value(),Code::Reconfirm);return *result;
 }
-Mailbox StorageLocator::registerMailbox(const QString& token,int revision,bool reconfirm) const {
+MailboxConfirmation StorageLocator::confirmMailbox(const QString& token,int revision) const {
+    std::lock_guard guard(impl_->mutex);auto& x=*impl_;x.checkRoot();
+    const auto snapshot=x.snapshot();require(snapshot.raw&&snapshot.view.revision==revision,Code::Conflict);
+    // Refresh observation first, so an invalidated candidate cannot be reused.
+    list();const auto pending=x.candidates.find(token);
+    const auto a=pending!=x.candidates.end()&&!pending->second.reservedAccount.isEmpty()?pending->second.reservedAccount:token;
+    const auto found=std::find_if(snapshot.boxes.begin(),snapshot.boxes.end(),[&](const Mailbox& m){return m.accountId==a;});
+    require(found!=snapshot.boxes.end(),Code::Reconfirm);
+    io::Directory config(x.config,false,true);
+    MailboxConfirmation c;c.root_=x.root;c.config_=x.config;c.rootIdentity_=x.initial;c.configIdentity_=config.identity();
+    c.token_=token;c.profileId_=snapshot.view.profileId;c.accountId_=a;c.revision_=revision;
+    c.manifest_=*snapshot.raw;c.installationId_=x.installation(config.read("installation.json"));c.legacyName_=found->legacyName;
+    if(found->legacyName)c.accountIdentity_=io::Directory(found->account).identity();
+    if(present(found->base))c.baseIdentity_=io::Directory(found->base,false,true).identity();
+    if(present(found->drafts))c.draftsIdentity_=io::Directory(found->drafts,false,true).identity();
+    if(pending!=x.candidates.end()&&found->legacyName)
+        require(pending->second.name==found->legacyName&&pending->second.identity==c.accountIdentity_,Code::Reconfirm);
+    x.checkRoot();config.check();require(x.snapshot().raw==snapshot.raw,Code::Conflict);return c;
+}
+Mailbox StorageLocator::registerMailbox(const QString& token,int revision,bool) const {
+    return registerConfirmed(token,revision,nullptr);
+}
+Mailbox StorageLocator::registerMailbox(const MailboxConfirmation& confirmation) const {
+    return registerConfirmed(confirmation.token_,confirmation.revision_,&confirmation);
+}
+Mailbox StorageLocator::registerConfirmed(const QString& token,int revision,const MailboxConfirmation* confirmation) const {
     std::lock_guard guard(impl_->mutex);
     auto& x=*impl_;x.checkRoot();require(mail::managed(x.root),Code::Permission);
     auto before=x.snapshot();require(before.view.revision==revision&&revision<INT_MAX,Code::Conflict);
-    auto pending=x.candidates.find(token);
+    auto all=list();auto pending=x.candidates.find(token);
     const auto selectedId=pending!=x.candidates.end()&&!pending->second.reservedAccount.isEmpty()?pending->second.reservedAccount:token;
-    auto all=list();auto registered=std::find_if(before.boxes.begin(),before.boxes.end(),[&](const Mailbox& m){return m.accountId==selectedId;});
+    auto registered=std::find_if(before.boxes.begin(),before.boxes.end(),[&](const Mailbox& m){return m.accountId==selectedId;});
     const bool existing=registered!=before.boxes.end();
+    std::unique_ptr<io::Directory> confirmedConfiguration;
+    if(confirmation){
+        confirmedConfiguration=std::make_unique<io::Directory>(x.config,false,true);
+        require(confirmedConfiguration->identity()==confirmation->configIdentity_,Code::Reconfirm);
+        require(existing&&confirmation->root_==x.root&&confirmation->config_==x.config&&
+            confirmation->rootIdentity_==x.initial&&confirmation->profileId_==before.view.profileId&&
+            confirmation->accountId_==selectedId&&confirmation->manifest_==before.raw&&
+            confirmation->legacyName_==registered->legacyName&&confirmation->installationId_==x.installation(confirmedConfiguration->read("installation.json")),Code::Reconfirm);
+    }
     std::optional<Identity> selectedIdentity,selectedBase;
+    std::optional<io::Directory> completedArea,completedDrafts;
     std::unique_ptr<io::Directory> selectedDirectory,selectedArea;
     if(existing){
         if(registered->legacyName){
             selectedDirectory=std::make_unique<io::Directory>(registered->account);
             selectedIdentity=selectedDirectory->identity();
             if(pending!=x.candidates.end())require(pending->second.name==registered->legacyName&&pending->second.identity==*selectedIdentity,Code::Reconfirm);
-        }else if(present(registered->base)){
+        }
+        if(present(registered->base)){
             selectedArea=std::make_unique<io::Directory>(registered->base,false,true);selectedBase=selectedArea->identity();
+        }
+        if(confirmation){
+            require(selectedIdentity==confirmation->accountIdentity_&&selectedBase==confirmation->baseIdentity_,Code::Reconfirm);
+            std::optional<Identity> drafts;
+            if(present(registered->drafts))drafts=io::Directory(registered->drafts,false,true).identity();
+            require(drafts==confirmation->draftsIdentity_,Code::Reconfirm);
         }
     }
     Impl::Candidate candidate;
@@ -247,15 +317,25 @@ Mailbox StorageLocator::registerMailbox(const QString& token,int revision,bool r
     }
     x.point("before-lock");
     auto d=x.rootHandle->child(".ggmail",true).child("profiles",true).child("default",true);
-    io::WriteLock lock(d);x.checkRoot();require(d.read("manifest.json")==before.raw,Code::Conflict);
+    io::WriteLock lock(d);x.checkRoot();require(d.read("manifest.json")==before.raw,Code::Conflict);x.point("after-lock");
     auto checkSelection=[&]{
-        x.checkRoot();
+        x.checkRoot();if(confirmedConfiguration){
+            confirmedConfiguration->check();
+            require(x.installation(confirmedConfiguration->read("installation.json"))==confirmation->installationId_,Code::Reconfirm);
+        }
         if(selectedDirectory)selectedDirectory->check();
         if(selectedArea)selectedArea->check();
         if(selectedIdentity)require(io::Directory(registered->account).identity()==*selectedIdentity,Code::Reconfirm);
-        if(existing&&registered->managed()){
+        if(existing){
             require(present(registered->base)==bool(selectedBase),Code::Reconfirm);
             if(selectedBase)require(io::Directory(registered->base,false,true).identity()==*selectedBase,Code::Reconfirm);
+        }
+        if(completedArea)completedArea->check();
+        if(completedDrafts)completedDrafts->check();
+        if(confirmation&&!completedDrafts){
+            std::optional<Identity> drafts;
+            if(present(registered->drafts))drafts=io::Directory(registered->drafts,false,true).identity();
+            require(drafts==confirmation->draftsIdentity_,Code::Reconfirm);
         }
     };
     checkSelection();
@@ -292,6 +372,7 @@ Mailbox StorageLocator::registerMailbox(const QString& token,int revision,bool r
     auto config=[&]() -> io::Directory {
         try{
             io::Directory opened(x.config,false,true);
+            if(confirmedConfiguration)require(opened.identity()==confirmedConfiguration->identity(),Code::Reconfirm);
             if(initializedConfig)require(opened.identity()==initializedHandle->identity()&&opened.read("installation.json")==initializedInstallation,Code::Reconfirm);
             return opened;
         }catch(const Error&){if(initializedConfig)throw Error(Code::Uncertain);throw;}
@@ -304,28 +385,33 @@ Mailbox StorageLocator::registerMailbox(const QString& token,int revision,bool r
         try{
             if(initializedParent)initializedParent->check();
             config.check();
+            if(confirmedConfiguration){confirmedConfiguration->check();require(config.identity()==confirmedConfiguration->identity(),Code::Reconfirm);}
             if(initializedConfig)require(config.identity()==initializedHandle->identity()&&config.read("installation.json")==initializedInstallation,Code::Reconfirm);
         }catch(const Error&){if(initializedConfig)throw Error(Code::Uncertain);throw;}
     };
     checkConfiguration();
     auto install=config.read("installation.json");const auto installation=x.installation(install);
-    auto checkInstallation=[&]{checkConfiguration();require(config.read("installation.json")==install,initializedConfig?Code::Uncertain:Code::Reconfirm);};
+    if(confirmation)require(installation==confirmation->installationId_,Code::Reconfirm);
+    auto checkInstallation=[&]{
+        checkConfiguration();require(config.read("installation.json")==install,initializedConfig?Code::Uncertain:Code::Reconfirm);
+        if(confirmation)require(x.installation(config.read("installation.json"))==confirmation->installationId_,Code::Reconfirm);
+    };
     std::map<QString,Identity> confirmed;
     std::optional<QByteArray> bindingBefore;
     if(before.raw){
         bindingBefore=read(x.config/"profiles"/str(before.view.profileId)/"binding.json");
-        bool complete=false;
+        bool complete=false;QSet<QString> incompleteManaged;
         try{x.accounts(before,installation);const bool bound=x.binding(before,installation,true,&confirmed);
-            const bool ready=x.managedReady(before);complete=bound&&ready;}catch(const Error& e){
+            const bool ready=x.managedReady(before,&incompleteManaged);complete=bound&&ready;}catch(const Error& e){
             // Missing initial files can be retried; malformed or mismatched files cannot.
             if(e.code!=Code::Reconfirm)throw;
             if(read(x.config/"profiles"/str(before.view.profileId)/"binding.json"))throw;
         }
         require(read(x.config/"profiles"/str(before.view.profileId)/"binding.json")==bindingBefore,Code::Conflict);
         if(existing&&complete){checkSelection();checkInstallation();return resolve(registered->account);}
-        require(complete||(reconfirm&&existing),Code::Reconfirm);
+        require(complete||(confirmation&&existing),Code::Reconfirm);
         if(!complete)for(const auto& m:before.boxes){
-            if((m.legacyName&&!confirmed.contains(m.accountId))||(m.managed()&&!present(m.drafts)))
+            if((m.legacyName&&!confirmed.contains(m.accountId))||incompleteManaged.contains(m.accountId))
                 require(m.accountId==selectedId,Code::Reconfirm);
         }
     }
@@ -346,7 +432,10 @@ Mailbox StorageLocator::registerMailbox(const QString& token,int revision,bool r
         confirmed.emplace(m.accountId,m.accountId==selected.accountId?(existing?*selectedIdentity:candidate.identity):io::Directory(m.account).identity());
     auto checkEntities=[&]{
         checkSelection();checkInstallation();
-        if(!existing&&selected.managed())require(!present(selected.base)&&!present(selected.account),Code::Reconfirm);
+        if(selected.managed()){
+            require(!present(selected.account),Code::Reconfirm);
+            if(!existing&&!completedArea)require(!present(selected.base),Code::Reconfirm);
+        }
         for(const auto& m:next.boxes)if(m.legacyName)
             require(io::Directory(m.account).identity()==confirmed.at(m.accountId),Code::Reconfirm);
     };
@@ -360,12 +449,26 @@ Mailbox StorageLocator::registerMailbox(const QString& token,int revision,bool r
     x.checkRoot();x.point("before-binding");
     x.point("writing-binding");y.write("binding.json",{{"format",1},{"installationId",installation},{"profileId",next.view.profileId},{"root",identityJson(x.initial)},{"legacy",legacy}},bindingBefore,checkedHook);
     x.point("after-binding");
-    // A managed mailbox becomes usable only after its durable empty draft area
-    // exists. An older, otherwise identical binding cannot mask an interrupted append.
+    // A separate strict record proves which exact durable managed directory was
+    // completed. Presence or an older binding is never completion evidence.
     if(selected.managed()){
-        auto areas=d.child("accounts",true);
-        if(existing)areas.child(str(selected.accountId),true).child("drafts",true);
-        else areas.exclusiveChild(str(selected.accountId)).exclusiveChild("drafts");
+        checkEntities();auto areas=d.child("accounts",true);
+        if(existing&&selectedBase)completedArea.emplace(areas.child(str(selected.accountId)));
+        else completedArea.emplace(areas.exclusiveChild(str(selected.accountId)));
+        if(existing)selectedBase=completedArea->identity();
+        if(confirmation&&confirmation->draftsIdentity_){
+            completedDrafts.emplace(completedArea->child("drafts"));
+            require(completedDrafts->identity()==*confirmation->draftsIdentity_,Code::Reconfirm);
+        }else completedDrafts.emplace(completedArea->exclusiveChild("drafts"));
+        checkEntities();x.point("before-managed-area-sync");checkEntities();
+        require(!::fsync(completedDrafts->fd())&&!::fsync(completedArea->fd())&&!::fsync(areas.fd()),Code::Uncertain);
+        x.point("after-managed-area-sync");checkEntities();
+        const auto name=x.completionName(selected.accountId);require(!y.read(name),Code::Reconfirm);
+        const Obj proof{{"format",1},{"installationId",installation},{"profileId",next.view.profileId},
+            {"accountId",selected.accountId},{"root",identityJson(x.initial)},
+            {"base",identityJson(completedArea->identity())},{"drafts",identityJson(completedDrafts->identity())}};
+        x.point("writing-managed-completion");
+        y.write(name,proof,{},checkedHook);x.point("after-managed-completion");checkEntities();
     }
     return resolve(selected.account);
 }

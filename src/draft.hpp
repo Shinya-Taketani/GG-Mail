@@ -340,54 +340,98 @@ struct DraftSaveRecord {
     std::string name,bytes;
     dev_t device{};
     ino_t inode{};
+    // renamed also covers EIO from publication: absence is then inconclusive.
     bool created=false,renamed=false;
 };
 
+// Validate and read an attachment once before creating any storage metadata.
+// The prepared value is transient and is never persisted as settings.
+struct PreparedDraft {
+    std::string id,name,bytes;
+};
+inline PreparedDraft prepareDraft(const Message& message) {
+    const auto id=draft_detail::identifier();
+    return {id,"draft-"+id+".eml",draft_detail::serialize(message,id)};
+}
+namespace draft_detail {
+// An anonymous inode cannot be substituted by changing a temporary pathname.
+// Unsupported filesystems fail closed; there is no named-file fallback.
+inline int anonymousFile(int directoryFd) {
+    return ::openat(directoryFd,".",O_TMPFILE|O_RDWR|O_CLOEXEC,0600);
+}
+inline int linkFileAt(int fileFd,int directoryFd,const std::string& name) {
+    // AT_EMPTY_PATH may require a capability. The procfs descriptor form also
+    // links this exact open inode and works without that privilege.
+    if(!::linkat(fileFd,"",directoryFd,name.c_str(),AT_EMPTY_PATH))return 0;
+    if(errno!=EPERM&&errno!=ENOENT)return -1;
+    const auto descriptor="/proc/self/fd/"+std::to_string(fileFd);
+    return ::linkat(AT_FDCWD,descriptor.c_str(),directoryFd,name.c_str(),AT_SYMLINK_FOLLOW);
+}
+inline bool sameFileAt(int directoryFd,const std::string& name,int fileFd) {
+    struct stat opened{},named{};
+    return !::fstat(fileFd,&opened)&&!::fstatat(directoryFd,name.c_str(),&named,AT_SYMLINK_NOFOLLOW)&&
+        S_ISREG(opened.st_mode)&&S_ISREG(named.st_mode)&&opened.st_dev==named.st_dev&&opened.st_ino==named.st_ino&&
+        opened.st_uid==::geteuid()&&opened.st_nlink==1&&!(opened.st_mode&0077);
+}
+inline bool equalFileBytes(int fileFd,std::string_view bytes) {
+    struct stat before{},after{};
+    if(::fstat(fileFd,&before)||!S_ISREG(before.st_mode)||before.st_size<0||std::size_t(before.st_size)!=bytes.size())return false;
+    std::array<char,32768> buffer{};std::size_t offset=0;
+    while(offset<bytes.size()){
+        const auto n=::pread(fileFd,buffer.data(),std::min(buffer.size(),bytes.size()-offset),off_t(offset));
+        if(n<0&&errno==EINTR)continue;
+        if(n<=0||std::string_view(buffer.data(),std::size_t(n))!=bytes.substr(offset,std::size_t(n)))return false;
+        offset+=std::size_t(n);
+    }
+    return !::fstat(fileFd,&after)&&before.st_size==after.st_size&&before.st_mtim.tv_sec==after.st_mtim.tv_sec&&
+        before.st_mtim.tv_nsec==after.st_mtim.tv_nsec&&before.st_ctim.tv_sec==after.st_ctim.tv_sec&&
+        before.st_ctim.tv_nsec==after.st_ctim.tv_nsec;
+}
+}
 // The caller owns and validates this descriptor. Never reopen its display path.
-inline fs::path saveDraftAt(int directoryFd,const fs::path& folder,const Message& m,
-                           const std::function<void(const char*)>& validate={},
-                           DraftSaveRecord* record=nullptr) {
+inline fs::path savePreparedDraftAt(int directoryFd,const fs::path& folder,const PreparedDraft& prepared,
+                                   const std::function<void(const char*)>& validate={},
+                                   DraftSaveRecord* record=nullptr) {
     using namespace draft_detail;
-    const auto id = identifier();
-    const auto bytes = serialize(m, id);
-    const auto name = "draft-" + id + ".eml";
-    const auto temp = "." + name + ".tmp";
-    auto result = folder / name;
+    require(prepared.name=="draft-"+prepared.id+".eml"&&prepared.id.size()==32&&
+        prepared.id.find_first_not_of("0123456789ABCDEF")==std::string::npos);
+    const auto& bytes=prepared.bytes;const auto& name=prepared.name;
+    auto result=folder/name;
     if(record){*record={};record->name=name;record->bytes=bytes;}
     auto point=[&](const char* stage){if(validate)validate(stage);};
-    point("before-write");
-    Fd fd(::openat(directoryFd, temp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600));
-    bool renamed=false;
+    point("before-write");Fd fd(anonymousFile(directoryFd));bool renamed=false;
     try {
-        if(record){struct stat created{};require(!::fstat(fd.value,&created));
-            record->device=created.st_dev;record->inode=created.st_ino;record->created=true;}
-        point("after-temp-open");
-        require(::fchmod(fd.value, 0600) == 0);
-        std::size_t pos = 0;
-        while (pos < bytes.size()) {
-            const auto n = ::write(fd.value, bytes.data() + pos, bytes.size() - pos);
-            if (n < 0 && errno == EINTR) continue;
-            require(n > 0);
-            pos += static_cast<std::size_t>(n);
+        struct stat created{};require(!::fstat(fd.value,&created)&&S_ISREG(created.st_mode)&&created.st_nlink==0);
+        if(record){record->device=created.st_dev;record->inode=created.st_ino;record->created=true;}
+        point("after-temp-open");require(!::fchmod(fd.value,0600));
+        std::size_t pos=0;
+        while(pos<bytes.size()){
+            const auto n=::write(fd.value,bytes.data()+pos,bytes.size()-pos);
+            if(n<0&&errno==EINTR)continue;require(n>0);pos+=std::size_t(n);
         }
-        require(::fsync(fd.value) == 0);
-        point("before-rename");
-        require(::renameat2(directoryFd, temp.c_str(), directoryFd, name.c_str(), RENAME_NOREPLACE) == 0);
-        renamed=true;
-        if(record)record->renamed=true;
-        point("after-rename");
+        require(!::fsync(fd.value));point("before-rename");
+        require(!::fstat(fd.value,&created)&&created.st_nlink==0&&equalFileBytes(fd.value,bytes));
+        if(linkFileAt(fd.value,directoryFd,name)){
+            if(errno==EIO){renamed=true;if(record)record->renamed=true;throw DraftSaveUncertain();}
+            require(false);
+        }
+        renamed=true;if(record)record->renamed=true;
+        auto confirmed=[&]{require(sameFileAt(directoryFd,name,fd.value)&&equalFileBytes(fd.value,bytes));};
+        point("after-rename");confirmed();point("before-dir-sync");confirmed();
         if(::fsync(directoryFd))throw DraftSaveUncertain();
-    } catch (...) {
-        if(renamed)throw DraftSaveUncertain();
-        ::unlinkat(directoryFd, temp.c_str(), 0);
-        throw;
-    }
+        point("after-dir-sync");confirmed();
+    }catch(...){if(renamed)throw DraftSaveUncertain();throw;}
     return result;
 }
-
-inline fs::path saveDraft(const fs::path& folder, const Message& m) {
-    draft_detail::Fd dir(draft_detail::directory(folder));
-    return saveDraftAt(dir.value,folder,m);
+inline fs::path saveDraftAt(int directoryFd,const fs::path& folder,const Message& message,
+                           const std::function<void(const char*)>& validate={},
+                           DraftSaveRecord* record=nullptr) {
+    return savePreparedDraftAt(directoryFd,folder,prepareDraft(message),validate,record);
+}
+inline fs::path saveDraft(const fs::path& folder,const Message& message) {
+    const auto prepared=prepareDraft(message);
+    draft_detail::Fd directory(draft_detail::directory(folder));
+    return savePreparedDraftAt(directory.value,folder,prepared);
 }
 
 inline Message readDraft(const fs::path& file) {

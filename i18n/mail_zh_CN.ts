@@ -955,7 +955,7 @@
         </message>
         <message>
             <source>このアプリについて</source>
-            <translation>关于邮件文件</translation>
+            <translation>关于 GG-Mail</translation>
         </message>
         <message>
             <source>このフォルダの件名・差出人で検索</source>

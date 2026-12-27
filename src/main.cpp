@@ -424,7 +424,7 @@ public:
         setupFilters();
         auto *about = menuBar()->addMenu(tr("ヘルプ"))->addAction(tr("このアプリについて"));
         connect(about, &QAction::triggered, this, [this]{
-            QMessageBox::information(this, "GG-Mail 0.3.0",
+            QMessageBox::information(this, QApplication::applicationName() + QLatin1Char(' ') + QApplication::applicationVersion(),
                 tr("閲覧・草稿保存・振り分け・ルール移行の試作版です。ネットワークでの送受信は行いません。"));
         });
         ui.compose->setText(compose->text());
@@ -484,6 +484,7 @@ int main(int argc, char **argv) {
     ::umask(0077);
     QApplication app(argc, argv);
     QApplication::setApplicationName("GG-Mail");
+    QApplication::setApplicationVersion(QStringLiteral(GG_MAIL_VERSION));
     QStringList args = app.arguments();
     args.removeFirst();
     bool test = args.removeAll("--self-test") > 0;

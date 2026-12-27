@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(GGMail VERSION 0.3.0 LANGUAGES CXX)
+project(GGMail VERSION 0.3.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,6 +22,7 @@ qt_add_executable(mail-files
 )
 set_target_properties(mail-files PROPERTIES AUTOMOC ON AUTOUIC ON)
 target_link_libraries(mail-files PRIVATE ggwidgets)
+target_compile_definitions(mail-files PRIVATE GG_MAIL_VERSION="${PROJECT_VERSION}")
 set(QT_I18N_SOURCE_LANGUAGE ja)
 set(catalogs i18n/mail_en.ts i18n/mail_zh_CN.ts)
 if(Qt6_VERSION VERSION_LESS "6.7")

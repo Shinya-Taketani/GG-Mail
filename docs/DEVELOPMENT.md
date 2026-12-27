@@ -4,7 +4,7 @@
 
 ## 1. 作業場所と安全なデータ
 
-作業ルートは `~/src/GG-Mail` に統一します。[README.md](../README.md) の `GG-Mail-0.3.0` は以前の ZIP 展開例であり、この開発手順のディレクトリ名ではありません。
+作業ルートは `~/src/GG-Mail` に統一します。[README.md](../README.md) のビルド例でも同じ場所を使います。
 
 新しい環境では、先に「2. 新規 Kubuntu 環境の依存関係」を用意してから clone します。Git やビルド用ツールが導入済みなら、そのまま以下へ進めます。
 
@@ -162,7 +162,7 @@ GitHub ホストの `ubuntu-26.04`（x64）、ジョブ表示名 `linux-debug`�
 
 現在の対象は Debug と標準試験です。翻訳の全件監査、静的解析、サニタイザー、実 Flatpak ランタイム試験は [ROADMAP.md](ROADMAP.md) の後続候補です。
 
-初回PRで GitHub 上のCI成功を確認した後の保護設定候補は、main へのPR必須、`linux-debug` 成功必須、強制push・削除禁止です。個人開発なら必須承認0人を候補にします。これらは**未設定の候補**で、この作業では GitHub の設定を変更しません。
+main の推奨設定はPR必須、GitHub Actions の `linux-debug` 成功必須、強制push・削除禁止です。個人開発時は必須承認を0人とします。[リポジトリのルール](https://github.com/Shinya-Taketani/GG-Mail/rules)で現在の適用状況を確認してください。
 
 ## 7. 実装と設計の区別
 

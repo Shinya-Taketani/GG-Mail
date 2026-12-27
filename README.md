@@ -1,21 +1,27 @@
-# GG-Mail 0.3.0
+# GG-Mail 0.3.1
 
-Linux 向けファイル保存型メールソフトの試作版です。KubuntuMailFiles 0.2.0 の閲覧と草稿保存を引き継ぎ、基本設計書 v0.2 の F06（振り分け）と F07（秀丸メールの設定移行）を追加しました。
+Linux 向けファイル保存型メールソフトの試作版です。ローカルでの閲覧、草稿保存、振り分けと秀丸メールのルール移行を試せます。ネットワーク経由の送受信には未対応です。
 
-**すでに ~/MailData へメールを複製している方は、手順1と3だけで移行できます。** 取り込み済みの本文・添付ファイルを再展開する必要はありません。今までのプロジェクトはそのまま残せます。作業前に旧アプリを閉じ、元の ZIP と現在の MailData のバックアップを保管してください。
+v0.3.1 では開発手順と自動テストを整備し、「このアプリについて」にビルド時の版番号を表示します。v0.3.0 からの更新で、メールやルールの再取り込みは不要です。
+
+**メールをすでに複製し、ルールだけを新たに取り込む場合は手順1と3を参照してください。** 取り込み済みの本文・添付ファイルを再展開する必要はありません。今までのプロジェクトはそのまま残せます。作業前に旧アプリを閉じ、元の ZIP と現在の MailData のバックアップを保管してください。
 
 ## 1　Kubuntu の Konsole でビルド
 
-旧版の開発環境がある場合、新しく必要な開発パッケージは zlib1g-dev、libpcre2-dev です。ZIP をホームに保存した場合の例です。
+新しい環境では、先に下記のパッケージと[開発手順](docs/DEVELOPMENT.md)を確認します。初回だけ、次のコマンドでリポジトリを取得します。すでに `~/src/GG-Mail` がある場合は、このブロックを飛ばしてください。
 
 ```bash
-sudo apt install zlib1g-dev libpcre2-dev
 mkdir -p "$HOME/src" &&
-unzip -n "$HOME/GG-Mail-0.3.0.zip" -d "$HOME/src" &&
-cd "$HOME/src/GG-Mail-0.3.0" &&
+git clone https://github.com/Shinya-Taketani/GG-Mail.git "$HOME/src/GG-Mail"
+```
+
+確認したいブランチまたはタグを選んでから、次のコマンドでビルドします。
+
+```bash
+cd "$HOME/src/GG-Mail" &&
 cmake --preset debug &&
 cmake --build --preset debug &&
-ctest --preset debug
+ctest --preset debug --no-tests=error --output-on-failure
 ```
 
 VS Code ではプロジェクト直下で `code .` を実行します。Ctrl+Shift+B でビルド、F5 の「Demo (GDB)」で一時データ、「MailData (GDB)」で通常データを開けます。CMake Tools と C/C++ の推奨拡張は .vscode に登録済みです。
@@ -35,7 +41,7 @@ sudo apt install build-essential cmake ninja-build gdb git pkg-config unzip pyth
 ## 2　デモで動かす
 
 ```bash
-cd "$HOME/src/GG-Mail-0.3.0"
+cd "$HOME/src/GG-Mail" &&
 ./build/debug/mail-files --demo --lang ja
 ```
 
@@ -52,7 +58,7 @@ cd "$HOME/src/GG-Mail-0.3.0"
 ## 3　既存のメールに振り分けルールだけを追加
 
 ```bash
-cd "$HOME/src/GG-Mail-0.3.0"
+cd "$HOME/src/GG-Mail" &&
 ./build/debug/mail-files
 ```
 

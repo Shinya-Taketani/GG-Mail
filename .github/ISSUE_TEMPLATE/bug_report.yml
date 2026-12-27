@@ -1,0 +1,70 @@
+name: 不具合報告
+description: 架空のデータを使った再現手順と期待結果・実際の結果を報告します。
+body:
+  - type: markdown
+    attributes:
+      value: |
+        このリポジトリの Issue は公開されます。
+        個人情報、実メール・添付、認証情報、実際の設定を投稿しないでください。
+        架空の例やデモで再現し、実際の ZIP・生ログ・実画面は添付せず、必要な情報だけを文章にしてください。
+  - type: input
+    id: version
+    attributes:
+      label: GG-Mail の版・コミット
+      placeholder: 例：0.3.0 / コミット短縮SHA（不明なら「不明」）
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 実行環境
+      description: 不明な項目は「不明」で構いません。
+      value: |
+        OS・版：
+        KDE Plasma の版：
+        Qt の版：
+        Wayland / X11：
+    validations:
+      required: false
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 再現条件と手順
+      description: デモまたは架空データで、前提と操作順を記入してください。
+      placeholder: |
+        前提：デモ起動、日本語
+        1. …を選ぶ
+        2. …を実行する
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期待結果
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 実際の結果
+      description: 個人情報を含まない内容に要約してください。
+    validations:
+      required: true
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: 再現頻度
+      options:
+        - 不明
+        - 毎回
+        - ときどき
+        - 一度だけ
+    validations:
+      required: false
+  - type: textarea
+    id: data_impact
+    attributes:
+      label: データへの影響
+      description: 原本・表示状態・設定・草稿への影響や復旧の可否を記入。未確認なら「不明」としてください。
+    validations:
+      required: false

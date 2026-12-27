@@ -1,0 +1,14 @@
+/build/
+/CMakeUserPresets.json
+/.flatpak-builder/
+MailData*/
+*.eml
+*.zip
+*.qm
+__pycache__/
+.env
+.ggmail/
+filter.txt
+filter.bk*
+FilterUpdateLog.txt
+!examples/filter.txt

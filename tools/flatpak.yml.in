@@ -1,0 +1,21 @@
+id: org.example.KubuntuMailFiles
+runtime: org.kde.Platform
+runtime-version: '@KDE_BRANCH@'
+sdk: org.kde.Sdk
+command: mail-files
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - '--filesystem=~/MailData:create'
+modules:
+  - name: mail-files
+    buildsystem: cmake-ninja
+    builddir: true
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=Release
+      - -DBUILD_TESTING=OFF
+    sources:
+      - type: dir
+        path: input

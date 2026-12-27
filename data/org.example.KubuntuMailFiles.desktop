@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=GG-Mail
+Name[ja]=GG-Mail
+Name[en]=GG-Mail
+Name[zh]=GG-Mail
+Comment=メールの振り分けと秀丸メールからのルール移行
+Comment[en]=Filter messages and migrate Hidemaru Mail rules
+Comment[zh]=筛选邮件和导入秀丸邮件规则
+Exec=mail-files
+Icon=internet-mail
+Terminal=false
+Categories=Office;Email;

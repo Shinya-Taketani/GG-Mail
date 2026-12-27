@@ -1,0 +1,6 @@
+請求書を Billing へ
+	"From:" が "billing@example.org" を含む
+	→ "Billing"に移動する
+サポート窓口
+	"Reply-To:" が "support@example.org" である
+	→ "Billing"に移動する

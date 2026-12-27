@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>MainWindow</class>
+ <widget class="QMainWindow" name="MainWindow">
+  <property name="geometry"><rect><x>0</x><y>0</y><width>1060</width><height>650</height></rect></property>
+  <widget class="QWidget" name="centralwidget">
+   <layout class="QVBoxLayout" name="layout">
+    <item>
+     <layout class="QHBoxLayout" name="commands">
+      <item><widget class="QPushButton" name="compose"/></item>
+      <item><widget class="QPushButton" name="reload"/></item>
+      <item><widget class="QLineEdit" name="search">
+       <property name="clearButtonEnabled"><bool>true</bool></property>
+      </widget></item>
+     </layout>
+    </item>
+    <item>
+     <widget class="QSplitter" name="horizontal">
+      <property name="orientation"><enum>Qt::Horizontal</enum></property>
+      <widget class="QTreeWidget" name="folders">
+       <property name="minimumSize"><size><width>160</width><height>0</height></size></property>
+       <property name="textElideMode"><enum>Qt::ElideMiddle</enum></property>
+       <column><property name="text"><string notr="true"></string></property></column>
+      </widget>
+      <widget class="QSplitter" name="vertical">
+       <property name="orientation"><enum>Qt::Vertical</enum></property>
+       <widget class="QTableWidget" name="messages">
+        <property name="editTriggers"><set>QAbstractItemView::NoEditTriggers</set></property>
+        <property name="alternatingRowColors"><bool>true</bool></property>
+        <property name="selectionMode"><enum>QAbstractItemView::ExtendedSelection</enum></property>
+        <property name="selectionBehavior"><enum>QAbstractItemView::SelectRows</enum></property>
+        <property name="showGrid"><bool>false</bool></property>
+        <attribute name="verticalHeaderVisible"><bool>false</bool></attribute>
+       </widget>
+       <widget class="QPlainTextEdit" name="body">
+        <property name="readOnly"><bool>true</bool></property>
+       </widget>
+      </widget>
+     </widget>
+    </item>
+   </layout>
+  </widget>
+  <widget class="QStatusBar" name="statusbar"/>
+ </widget>
+ <tabstops><tabstop>compose</tabstop><tabstop>reload</tabstop><tabstop>search</tabstop><tabstop>folders</tabstop><tabstop>messages</tabstop><tabstop>body</tabstop></tabstops>
+ <resources/>
+ <connections/>
+</ui>

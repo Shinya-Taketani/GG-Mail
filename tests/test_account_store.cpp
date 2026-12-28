@@ -4,6 +4,8 @@
 #include "account_write_review.hpp"
 #include "registry_review_cases.hpp"
 #include "atomic_registry_review.hpp"
+#include "read_snapshot_review.hpp"
+#include "final_boundary_review.hpp"
 #include <QCoreApplication>
 #include <QJsonDocument>
 #include <QTemporaryDir>
@@ -278,7 +280,7 @@ void permissionsLocksAndAtomicity(){
 }
 int main(int argc,char** argv){
     ::umask(0077);QCoreApplication app(argc,argv);
-    try{review_account_write::run();registry_review_cases::runAll();atomic_registry_review::run();deterministicRuntime();observationAndCancel();registrationAndManaged();legacyHistoryAndUndo();interruptionRecovery();interruptedManagedAppend();changedEntities();invalidCandidates();strictJsonAndCorruption();schemaFailureMatrix();concurrentRegistration();changedDuringCommit();permissionsLocksAndAtomicity();}
+    try{review_account_write::run();registry_review_cases::runAll();atomic_registry_review::run();read_snapshot_review::run();final_boundary_probe::run();deterministicRuntime();observationAndCancel();registrationAndManaged();legacyHistoryAndUndo();interruptionRecovery();interruptedManagedAppend();changedEntities();invalidCandidates();strictJsonAndCorruption();schemaFailureMatrix();concurrentRegistration();changedDuringCommit();permissionsLocksAndAtomicity();}
     catch(int line){std::cerr<<"account_store failed at line "<<line<<'\n';return 1;}
     catch(const Error& e){std::cerr<<"account_store registry error category "<<int(e.code)<<'\n';return 1;}
     catch(...){std::cerr<<"account_store failed\n";return 1;}

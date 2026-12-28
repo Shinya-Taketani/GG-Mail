@@ -188,6 +188,14 @@ void Directory::write(const std::string& name,const QJsonObject& object,const st
             const auto temporary="."+newId().toStdString()+".tmp";
             require(!mail::draft_detail::linkFileAt(file.value,fd_,temporary),Code::Conflict);
             require(mail::draft_detail::sameFileAt(fd_,temporary,file.value)&&mail::draft_detail::equalFileBytes(file.value,view),Code::Conflict);
+            // A last destination check also catches changes during link. It
+            // cannot close the following check-to-rename interval against a
+            // same-UID writer that ignores the shared lock.
+            require(read(name)==expected,Code::Conflict);
+            struct stat destination{};require(!::fstatat(fd_,name.c_str(),&destination,AT_SYMLINK_NOFOLLOW)&&
+                destination.st_dev==original->st_dev&&destination.st_ino==original->st_ino&&destination.st_size==original->st_size&&
+                destination.st_mtim.tv_sec==original->st_mtim.tv_sec&&destination.st_mtim.tv_nsec==original->st_mtim.tv_nsec&&
+                destination.st_ctim.tv_sec==original->st_ctim.tv_sec&&destination.st_ctim.tv_nsec==original->st_ctim.tv_nsec,Code::Conflict);
             publication(::renameat(fd_,temporary.c_str(),fd_,name.c_str()),Code::Io);
         }else publication(mail::draft_detail::linkFileAt(file.value,fd_,name),Code::Conflict);
         renamed=true;point("after-rename");confirmed();point("before-dir-sync");check();confirmed();

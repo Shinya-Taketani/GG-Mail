@@ -82,6 +82,9 @@ public:
     // reference capture and every operation still validate the full registry.
     static Account forListing(const registry::Mailbox&,std::shared_ptr<registry::StorageLocator>);
     AccountReference reference() const;
+    // Accept only identity additions pinned by this Account's exclusive
+    // creation. The returned reference does not assert that a write succeeded.
+    std::optional<AccountReference> ownedReference(const AccountReference& before) const;
     bool writable() const;
     fs::path source(const QString& relative) const;
     fs::path createDraft(const mail::Message&,DraftReceipt* receipt=nullptr) const;

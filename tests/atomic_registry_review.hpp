@@ -40,6 +40,39 @@ inline void filestorePublication() {
     std::cout<<"review03-4 filestore-JSON: cases="<<cases<<" own-commit="<<normal<<" interrupted="<<interrupted
         <<" uncertain="<<uncertain<<" foreign-preserved="<<preserved<<" foreign-committed=0 foreign-deleted=0\n";
 }
+inline void statePublication() {
+    int cases=0,normal=0,interrupted=0,uncertain=0,preserved=0;
+    for(bool existing:{false,true})for(bool same:{false,true})for(int phase=0;phase<4;++phase){
+        Fixture f;const auto root=f.root/"mail";mail::initialize(root);
+        auto locator=std::make_shared<gg::registry::StorageLocator>(root,f.root/"config/gg-mail");
+        gg::Account seed(root/"Local",locator);seed.save(seed.book());
+        if(existing){gg::Job job;auto p=seed.trial({"受信"},seed.book(),job,true);p.event="initial-event";seed.apply(p,job);}
+        const auto base=seed.base,final=base/"state.json";const auto old=existing?bytes(final):std::string();
+        fs::path foreign;std::string replacement;bool injected=false,namedTemporary=false;int outcome=0;
+        const auto boundary=phase==2?"after-rename":phase==3?"after-dir-sync":"before-rename";
+        gg::Account selected(root/"Local",locator,[&](const char* stage){
+            if(injected||std::string_view(stage)!=boundary)return;
+            fs::path candidate;if(phase>=2)candidate=final;
+            else for(const auto& entry:fs::directory_iterator(base))if(entry.path().extension()==".tmp")candidate=entry.path();
+            namedTemporary=!candidate.empty()&&phase<2;
+            const gg::Obj other{{"format",1},{"owner","Local"},{"items",gg::Obj{}},{"version",gg::uuid()},
+                {"seen",gg::Obj{{"foreign-state-event",gg::uuid()}}}};
+            if(candidate.empty()){check(phase<2);replacement=same?anonymousBytes(f.root):QJsonDocument(other).toJson(QJsonDocument::Compact).toStdString();foreign=base/".foreign.tmp";}
+            else{replacement=same?bytes(candidate):QJsonDocument(other).toJson(QJsonDocument::Compact).toStdString();foreign=candidate;fs::rename(candidate,f.root/"retained-state");}
+            put(foreign,replacement);injected=true;if(phase==1)throw Error(Code::Interrupted);
+        });
+        try{gg::Job job;auto p=selected.trial({"受信"},selected.book(),job,true);p.event="selected-event";selected.apply(p,job);outcome=1;++normal;}
+        catch(const Error& error){if(error.code==Code::Uncertain){outcome=3;++uncertain;}else{check(error.code==Code::Interrupted);outcome=2;++interrupted;}}
+        check(injected&&!namedTemporary&&fs::exists(foreign)&&bytes(foreign)==replacement);++preserved;
+        if(phase==0)check(outcome==1&&selected.state()["seen"].toObject().contains("selected-event"));
+        else if(phase==1)check(outcome==2&&(existing?bytes(final)==old:!fs::exists(final)));
+        else{check(outcome==3);auto restart=std::make_shared<gg::registry::StorageLocator>(root,f.root/"config/gg-mail");check(!gg::Account(root/"Local",restart).state().isEmpty());}
+        ++cases;
+    }
+    check(cases==16&&normal==4&&interrupted==4&&uncertain==8&&preserved==16);
+    std::cout<<"review04-F3 state.json: cases="<<cases<<" own-commit="<<normal<<" interrupted="<<interrupted
+        <<" uncertain="<<uncertain<<" foreign-preserved="<<preserved<<" foreign-committed=0 foreign-deleted=0\n";
+}
 inline void run() {
     int cases=0,normal=0,interrupted=0,uncertain=0,preserved=0,wrong=0;
     for(bool existing:{false,true})for(bool same:{false,true})for(int phase=0;phase<4;++phase){
@@ -76,5 +109,6 @@ inline void run() {
     std::cout<<"review03-4 JSON: cases="<<cases<<" own-commit="<<normal<<" interrupted="<<interrupted<<" uncertain="<<uncertain
         <<" foreign-preserved="<<preserved<<" foreign-committed="<<wrong<<" foreign-deleted=0 new-existing=2 collisions="<<collisions<<'\n';
     filestorePublication();
+    statePublication();
 }
 }

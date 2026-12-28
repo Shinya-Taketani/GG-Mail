@@ -170,6 +170,36 @@ void incompleteManagedMigrationTargets() {
     CHECK(protectedTargets==8&&normalLocal==6&&sharedStop==2);::umask(originalMask);
     std::printf("review03-1 migration-target-excluded=%d/8 normal-Local=%d/6 shared-incomplete-stop=%d/2 marker-unchanged=8/8\n",protectedTargets,normalLocal,sharedStop);
 }
+void isolatedManagedMigrationTargets() {
+    using registry_review_cases::Fixture;
+    using registry_review_cases::local;
+    using registry_review_cases::completionPath;
+    using registry_review_cases::bytes;
+    using registry_review_cases::putObject;
+    using registry_review_cases::tree;
+    const auto previousMask=::umask(0077);int excluded=0,healthy=0;
+    for(const auto* condition:{"unknown","accountId","missing"}){
+        Fixture f;auto locator=f.locator();const auto original=locator->registerMailbox(local(*locator).token,0);
+        const auto abnormal=locator->registerMailbox(locator->newMailbox().token,1),normal=locator->registerMailbox(locator->newMailbox().token,2);
+        const auto proof=completionPath(f,abnormal);
+        if(std::string(condition)=="missing")CHECK(fs::remove(proof));
+        else {auto object=registry::strictObject(bytes(proof));if(std::string(condition)=="unknown")object["unknown"]=true;
+            else object["accountId"]=normal.accountId;putObject(proof,object);}
+        const auto configBefore=tree(f.config),dataBefore=tree(abnormal.base);
+        locator=f.locator();Account active(original.account,locator);
+        const auto source=f.parent/"filter.txt";write(source,"Synthetic\n\t\"From:\" が \"synthetic@example.invalid\" である\n\t→ \"受信\"に移動する\n");
+        drive({[&](QDialog* dialog){
+            auto* targets=get<QComboBox>(dialog,"targetAccount");
+            CHECK(targets->count()==3&&targets->findText(abnormal.accountId)<0);++excluded;
+            CHECK(targets->findText("Local")>0&&targets->findText(normal.accountId)>0);healthy+=2;
+            auto* buttons=dialog->findChild<QDialogButtonBox*>();CHECK(buttons&&buttons->button(QDialogButtonBox::Cancel));
+            buttons->button(QDialogButtonBox::Cancel)->click();
+        }},[&]{migrate(nullptr,active,{"受信",false,{}},pathString(source));});
+        CHECK(tree(f.config)==configBefore&&tree(abnormal.base)==dataBefore);
+    }
+    ::umask(previousMask);
+    std::printf("review04-F6 migration-excluded=%d/3 healthy-targets=%d/6 record-unchanged=3/3\n",excluded,healthy);
+}
 } // namespace
 
 int main(int argc,char** argv) {
@@ -300,5 +330,6 @@ int main(int argc,char** argv) {
     CHECK(read(file)==messages && read(config)==renamed && !fs::exists(a.account/"受信/旧経理"));
     CHECK(count(a,"受信")==2 && count(a,"受信/経理")==0);
     incompleteManagedMigrationTargets();
+    isolatedManagedMigrationTargets();
     return 0;
 }

@@ -405,7 +405,15 @@ void migrate(QWidget* parent,const Account& active,const Query& q,QString path) 
         // A single file carries no source name. Bind to the chosen account so
         // a later import via the matching archive cannot duplicate the rules.
         if(src.account.isEmpty())src.account=to->currentText();
-        const auto selected=std::make_shared<Account>(targets.at(std::size_t(to->currentIndex()-1)),active.locator);
+        const auto& target=targets.at(std::size_t(to->currentIndex()-1));
+        // The active account and a matching migration target must share only
+        // their already-checked selection. Its own exclusive first creation can
+        // then be carried back to the caller without adopting another creator.
+        std::shared_ptr<Account> selected;
+        if(target.storage.account==active.account){
+            registry::require(active.reference()==target,registry::Code::Reconfirm);
+            selected=std::make_shared<Account>(active);
+        }else selected=std::make_shared<Account>(target,active.locator);
         const auto& account=*selected;
         auto parsed=run(parent,FilterUI::tr("ルールを解析しています…"),[&,codec=encoding->currentIndex()?encoding->currentText():QString()](Job& job){
             auto out=parse(src.bytes,account.folders().keys(),codec);

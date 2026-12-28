@@ -7,16 +7,28 @@
 #include <iostream>
 
 // The linker wraps fsync only for test_account_store. Every ordinary call is
-// passed straight through; the final regression arms one synthetic descriptor.
+// passed straight through. Synthetic tests arm either one descriptor mutation
+// or a persistent EIO for a checked parent after its named child exists.
 namespace review_account_write_fsync {
 inline std::filesystem::path target;
 inline dev_t device=0;
 inline ino_t inode=0;
 inline bool armed=false,changed=false,append=false;
+inline std::filesystem::path failureParent,failureChild;
+inline bool failSync=false;
+inline int syncAttempts=0,syncFailures=0;
 }
 extern "C" int __real_fsync(int);
 extern "C" int __wrap_fsync(int descriptor) {
     using namespace review_account_write_fsync;
+    if(failSync){
+        struct stat actual{},parent{},child{};
+        if(!::fstat(descriptor,&actual)&&!::stat(failureParent.c_str(),&parent)&&
+           actual.st_dev==parent.st_dev&&actual.st_ino==parent.st_ino&&
+           !::lstat(failureChild.c_str(),&child)){
+            ++syncAttempts;++syncFailures;errno=EIO;return -1;
+        }
+    }
     if(armed) {
         struct stat info{};
         if(!::fstat(descriptor,&info)&&info.st_dev==device&&info.st_ino==inode) {
@@ -415,5 +427,101 @@ inline void draftConfirmationSyncMutation() {
     check(denied==3);
     std::cout<<"Review03 receipt-sync: same-inode-file=reject same-inode-parent=reject size-change=reject normal=1 false-success=0 foreign-delete=0\n";
 }
-inline void run() {staleSelection();normalRetainedSelection();lockedTargetExchange();sidecarEntityExchange();draftFolderExchange();selectedDraftDirectoryExchange();missingLegacyDraftDirectory();lightweightReferences();draftResultConfirmation();rulesGenerationCollision();draftValidationBeforePreparation();draftPreparationRecovery();draftConfirmationSyncMutation();}
+inline std::map<std::string,std::string> completeTree(const std::filesystem::path& path) {
+    std::map<std::string,std::string> result;
+    for(const auto& item:std::filesystem::recursive_directory_iterator(path)){
+        const auto name=item.path().lexically_relative(path).native();
+        struct stat status{};check(!::lstat(item.path().c_str(),&status));
+        const auto metadata=std::to_string(status.st_dev)+":"+std::to_string(status.st_ino)+":"+
+            std::to_string(status.st_mode)+":"+std::to_string(status.st_nlink)+":";
+        if(item.is_directory())result.emplace(name,metadata+"directory");
+        else {std::ifstream stream(item.path(),std::ios::binary);
+            result.emplace(name,metadata+std::string(std::istreambuf_iterator<char>(stream),{}));}
+    }
+    return result;
+}
+inline void unconfirmedBaseAllWrites() {
+    int rejected=0,unchanged=0,statePathReached=0;
+    for(int operation=0;operation<6;++operation){
+        Fixture fixture;gg::Account selected(fixture.root/"Local",fixture.locator);
+        const auto original=selected.reference();check(!original.baseIdentity);
+        const auto rules=selected.book();
+        {std::ofstream stream(fixture.root/"Local/受信/synthetic.txt",std::ios::binary);
+            stream<<"\f! r:1\r\nFrom: sender@example.invalid\r\nSubject: Review04\r\n\r\nSynthetic\r\n";check(bool(stream));}
+        gg::Job job;auto preview=selected.trial({"受信"},rules,job,true);
+        check(!preview.cancelled&&preview.items.size()==1&&preview.changed==0);
+        preview.event="synthetic-review04-event";
+        std::filesystem::create_directories(selected.base);
+        {std::ofstream stream(selected.base/"foreign-marker",std::ios::binary);stream<<"External synthetic identity";check(bool(stream));}
+        const auto before=completeTree(selected.base);
+        bool denied=false;
+        try{
+            if(operation==0)selected.createDraft(message());
+            if(operation==1)selected.save(rules);
+            if(operation==2)selected.createFolder("受信/Unexpected");
+            if(operation==3)selected.apply(preview,job);
+            if(operation==4)selected.undo();
+            if(operation==5)selected.save(rules); // history restoration uses this write entry
+        }catch(const gg::registry::Error& error){denied=error.code==gg::registry::Code::Conflict||error.code==gg::registry::Code::Reconfirm;}
+        check(denied);++rejected;
+        check(completeTree(selected.base)==before);++unchanged;
+        check(selected.reference()==original);
+        const auto safe=selected.ownedReference(original);check(safe&&*safe==original&&!safe->baseIdentity);
+        // A new explicit selection may use the valid existing directory.
+        gg::Account confirmed(fixture.root/"Local",fixture.locator);
+        if(operation==3){
+            check(confirmed.apply(preview,job).committed==0);
+            check(confirmed.state()["seen"].toObject().contains(preview.event));++statePathReached;
+        }else if(operation==0){check(mail::readDraft(confirmed.createDraft(message())).body==message().body);}
+        else if(operation==2){confirmed.createFolder("受信/Confirmed");check(confirmed.folders().contains("受信/Confirmed"));}
+        else if(operation!=4){confirmed.save(confirmed.book());check(!confirmed.book()["version"].toString().isEmpty());}
+        // Undo has no history in this absence fixture: it is stopped by the
+        // target guard before its history precondition, not an exercised undo.
+    }
+    Fixture fixture;gg::Account owned(fixture.root/"Local",fixture.locator);
+    const auto before=owned.reference();owned.save(owned.book());
+    const auto after=owned.ownedReference(before);check(after&&after->baseIdentity&&*after==owned.reference());
+    owned.save(owned.book());check(owned.ownedReference(*after)==after);
+    auto unrelated=before;unrelated.storage.token+="-other";check(!owned.ownedReference(unrelated));
+    std::filesystem::rename(owned.base,owned.base.parent_path()/"retained-review04-owned");
+    std::filesystem::create_directory(owned.base);check(!owned.ownedReference(before));
+    check(rejected==6&&unchanged==6&&statePathReached==1);
+    std::cout<<"F2 unconfirmed base: guarded=6/6 whole-tree-unchanged=6/6 external-write=0 explicit-state-event=1 first-and-second-owned-save=2 undo-history-not-reached=1\n";
+}
+inline void cancelledPreparationPersistentSync() {
+    int rejected=0,recovered=0;
+    for(int kind=0;kind<3;++kind)for(bool recreate:{false,true}){
+        Fixture fixture;if(kind==1)check(std::filesystem::remove(fixture.root/"Local/草稿"));
+        auto selected=std::make_shared<gg::Account>(fixture.root/"Local",fixture.locator);
+        auto& faultParent=review_account_write_fsync::failureParent;
+        auto& faultChild=review_account_write_fsync::failureChild;
+        faultParent=kind==0?fixture.root:kind==1?fixture.root/"Local":selected->base.parent_path();
+        faultChild=kind==0?fixture.root/".ggmail":kind==1?fixture.root/"Local/草稿":selected->base;
+        review_account_write_fsync::failSync=true;
+        review_account_write_fsync::syncAttempts=review_account_write_fsync::syncFailures=0;
+        gg::DraftReceipt receipt;auto first=message();first.body="Cancelled first body";
+        bool firstDenied=false;
+        try{selected->createDraft(first,&receipt);}catch(const gg::registry::Error& error){
+            firstDenied=error.code==gg::registry::Code::Io||error.code==gg::registry::Code::Uncertain;}
+        const auto firstAttempts=review_account_write_fsync::syncAttempts,firstFailures=review_account_write_fsync::syncFailures;
+        check(firstDenied&&firstAttempts==1&&firstFailures==1&&receipt.preparationPending()&&!receipt.commitPossible());
+        check(files(fixture.root/"Local/草稿").empty());receipt=gg::DraftReceipt{};
+        if(recreate){fixture.locator=std::make_shared<gg::registry::StorageLocator>(fixture.root,fixture.config);
+            selected=std::make_shared<gg::Account>(fixture.root/"Local",fixture.locator);}
+        review_account_write_fsync::syncAttempts=review_account_write_fsync::syncFailures=0;
+        auto next=message();next.body="Explicit second body";bool secondDenied=false;
+        try{selected->createDraft(next,&receipt);}catch(const gg::registry::Error& error){secondDenied=error.code==gg::registry::Code::Io;}
+        const auto secondAttempts=review_account_write_fsync::syncAttempts,secondFailures=review_account_write_fsync::syncFailures;
+        check(secondDenied&&secondAttempts==1&&secondFailures==1&&receipt.preparationPending()&&!receipt.commitPossible());
+        check(files(fixture.root/"Local/草稿").empty());++rejected;
+        review_account_write_fsync::failSync=false;receipt=gg::DraftReceipt{};
+        const auto saved=selected->createDraft(next,&receipt);
+        check(files(saved.parent_path()).size()==1&&mail::readDraft(saved).body==next.body&&receipt.commitPossible());++recovered;
+        std::cout<<"F4 cancelled preparation: parent="<<kind<<" recreated="<<recreate<<" first-sync="<<firstAttempts
+            <<" first-EIO="<<firstFailures<<" second-sync="<<secondAttempts<<" second-EIO="<<secondFailures
+            <<" continued-eml=0 recovered-eml=1 old-body=0\n";
+    }
+    check(rejected==6&&recovered==6);
+}
+inline void run() {staleSelection();normalRetainedSelection();lockedTargetExchange();sidecarEntityExchange();draftFolderExchange();selectedDraftDirectoryExchange();missingLegacyDraftDirectory();lightweightReferences();draftResultConfirmation();rulesGenerationCollision();draftValidationBeforePreparation();draftPreparationRecovery();draftConfirmationSyncMutation();unconfirmedBaseAllWrites();cancelledPreparationPersistentSync();}
 }

@@ -1,4 +1,5 @@
 #include "filestore.hpp"
+#include "generation_migration.hpp"
 #include "adapters/registry_io.hpp"
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -31,7 +32,7 @@ bool AccountReference::operator==(const AccountReference& other) const {
 struct Account::Selection {
     registry::io::Directory root;
     std::unique_ptr<registry::io::Directory> legacy,sidecars,drafts;
-    std::optional<registry::Identity> ownedBase,ownedDrafts;
+    std::optional<registry::Identity> ownedDrafts;
     mutable std::mutex mutex;
     Selection(const fs::path& rootPath,const registry::Mailbox& storage):root(rootPath) {
         if(!storage.managed())legacy=std::make_unique<registry::io::Directory>(storage.account);
@@ -54,12 +55,9 @@ struct Account::Selection {
             registry::require(found&&errno==ENOENT,registry::Code::Reconfirm);
         }
     }
-    void bindBase(const registry::io::Directory& base,bool owned=false) {
+    void bindBase(const registry::io::Directory& base) {
         std::lock_guard guard(mutex);
-        if(!sidecars){
-            sidecars=std::make_unique<registry::io::Directory>(base.duplicate());
-            if(owned)ownedBase=base.identity();
-        }
+        registry::require(bool(sidecars),registry::Code::Reconfirm);
         sidecars->check();registry::require(sidecars->identity()==base.identity(),registry::Code::Reconfirm);
     }
     void bindDrafts(registry::io::Directory directory) {
@@ -76,10 +74,6 @@ struct Account::Selection {
     }
     bool ownedUpdate(AccountReference before,const AccountReference& current) const {
         std::lock_guard guard(mutex);
-        if(before.baseIdentity!=current.baseIdentity){
-            if(before.baseIdentity||!ownedBase||current.baseIdentity!=ownedBase)return false;
-            before.baseIdentity=current.baseIdentity;
-        }
         if(before.draftIdentity!=current.draftIdentity){
             if(before.draftIdentity||!ownedDrafts||current.draftIdentity!=ownedDrafts)return false;
             before.draftIdentity=current.draftIdentity;
@@ -87,6 +81,10 @@ struct Account::Selection {
         return before==current;
     }
 };
+namespace {
+generation::Stream boxStream(const Account&);
+void checkBox(const Account&);
+}
 struct AccountLock {
     using Created=std::function<void(const registry::io::Directory&,const registry::io::Directory&)>;
     struct Lease {
@@ -102,8 +100,11 @@ struct AccountLock {
     Created created;
     registry::io::Directory profile;
     registry::io::WriteLock write;
+    registry::io::Directory config;
+    registry::io::WriteLock terminalWrite;
     registry::io::Directory base;
     Lease lease;
+    Obj dependencies;
     static void syncPreparation(const registry::io::Directory& parent,const registry::io::Directory& child,const Created& observer) {
         // Recheck every link before a write, including links left visible
         // after a previous preparation failed. No receipt or process-local flag
@@ -114,12 +115,12 @@ struct AccountLock {
         parent.check();child.check();
     }
     static registry::io::Directory child(const registry::io::Directory& parent,const std::string& name,const Created& observer) {
-        auto result=parent.child(name,true,[&](const auto& value){if(observer)observer(parent,value);});
+        auto result=parent.child(name);
         syncPreparation(parent,result,observer);
         return result;
     }
     static registry::io::Directory profileDirectory(const Account& a,const Created& observer) {
-        registry::require(a.writable(),registry::Code::Reconfirm);
+        registry::require(a.locator->format2()&&a.sameTarget()&&a.storage.writable,registry::Code::Reconfirm);
         auto metadata=child(a.selection_->root,".ggmail",observer);
         auto profiles=child(metadata,"profiles",observer);
         auto result=child(profiles,"default",observer);
@@ -130,26 +131,25 @@ struct AccountLock {
     static registry::io::Directory baseDirectory(const Account& a,const registry::io::Directory& profile,const Created& observer) {
         auto accounts=child(profile,"accounts",observer);
         const auto expected=a.selection_->reference(a.storage).baseIdentity;
-        auto result=expected?accounts.child(a.base.filename().native()):
-            accounts.exclusiveChild(a.base.filename().native(),[&](const auto& value){
-                // Pin our inode before a parent fsync can fail. A pre-existing
-                // name is never admitted through this callback.
-                a.selection_->bindBase(value,true);
-                if(observer)observer(accounts,value);
-            });
-        if(expected)registry::require(result.identity()==*expected,registry::Code::Reconfirm);
+        registry::require(expected.has_value(),registry::Code::Reconfirm);
+        auto result=accounts.child(a.base.filename().native());
+        registry::require(result.identity()==*expected,registry::Code::Reconfirm);
         syncPreparation(accounts,result,observer);
         return result;
     }
-    AccountLock(const Account& a,Created observer={}):account(a),created(std::move(observer)),
-        profile(profileDirectory(a,created)),write(profile),base(baseDirectory(a,profile,created)),lease(base.fd()) {
+    AccountLock(const Account& a,Created observer={},bool verifying=false):account(a),created(std::move(observer)),
+        profile(profileDirectory(a,created)),write(profile),
+        config(a.locator->config(),false,true),terminalWrite(config),
+        base(baseDirectory(a,profile,created)),lease(base.fd()),dependencies(a.locator->validateWrite(a.storage)) {
         a.selection_->bindBase(base);
         check("after-lock");
+        if(!verifying)checkBox(a);
     }
     void check(const char* stage) const {
         if(account.checkpoint_)account.checkpoint_(stage);
-        registry::require(account.writable(),registry::Code::Reconfirm);
-        profile.check();base.check();
+        write.check();terminalWrite.check();profile.check();config.check();base.check();
+        account.selection_->check();
+        registry::require(account.locator->validateWrite(account.storage,false)==dependencies,registry::Code::Reconfirm);
     }
     int legacyFd() const {return account.selection_->legacy->fd();}
     int draftFd() const {return account.selection_->drafts->fd();}
@@ -212,8 +212,7 @@ bool safeRelative(const QString& s) {
     for(const auto& p:parts) if(!mail::native_detail::safePart(str(p))) return false;
     return true;
 }
-// A decision keeps its original read, including absence. Taking a new baseline
-// inside publish would silently adopt an update made since that decision.
+// Format 1 is read-only. No format 2 operation consults these file names.
 struct JsonSnapshot {
     fs::path path;
     std::optional<struct stat> identity;
@@ -245,8 +244,8 @@ JsonSnapshot snapshot(const registry::io::Directory& parent,const std::string& n
         !::fstatat(parent.fd(),name.c_str(),&finalName,AT_SYMLINK_NOFOLLOW)&&unchanged(opened,after)&&
         unchanged(opened,finalName)&&result.bytes.size()==opened.st_size,registry::Code::Conflict);
     privateFile(after);parent.check();result.identity=opened;
-    QJsonParseError error;const auto doc=QJsonDocument::fromJson(result.bytes,&error);
-    ensure(error.error==QJsonParseError::NoError&&doc.isObject()&&!doc.object().isEmpty());result.object=doc.object();return result;
+    result.object=generation::parse(result.bytes,maxFile);
+    ensure(!result.object.isEmpty());return result;
 }
 JsonSnapshot snapshot(const fs::path& file,bool optional=false) {
     struct stat named{};
@@ -256,92 +255,6 @@ JsonSnapshot snapshot(const fs::path& file,bool optional=false) {
     registry::io::Directory parent(file.parent_path(),false,true);return snapshot(parent,file.filename().native(),optional);
 }
 Obj json(const fs::path& file,bool optional=false) {return snapshot(file,optional).object;}
-void matchSnapshot(const registry::io::Directory& parent,const std::string& name,const JsonSnapshot& expected) {
-    registry::require(expected.path==parent.path()/name,registry::Code::Invalid);
-    const auto current=snapshot(parent,name,true);
-    registry::require(bool(current.identity)==bool(expected.identity),registry::Code::Conflict);
-    if(expected.identity)registry::require(unchanged(*expected.identity,*current.identity)&&expected.bytes==current.bytes,registry::Code::Conflict);
-}
-void publish(const registry::io::Directory& parent,const std::string& name,const Obj& data,const AccountLock& lock,const JsonSnapshot& expected) {
-    auto b=QJsonDocument(data).toJson(QJsonDocument::Compact);
-    ensure(b.size()<=qsizetype(maxFile));
-    const auto bytes=std::string_view(b.constData(),std::size_t(b.size()));
-    lock.check("before-write");parent.check();
-    matchSnapshot(parent,name,expected);
-    Fd fd(registry::io::checkedDescriptor(mail::draft_detail::anonymousFile(parent.fd())));
-    bool renamed=false;
-    auto confirmed=[&]{registry::require(mail::draft_detail::sameFileAt(parent.fd(),name,fd.value)&&
-        mail::draft_detail::equalFileBytes(fd.value,bytes),registry::Code::Uncertain);};
-    auto publication=[&](int result,registry::Code failure){if(result){if(errno==EIO){renamed=true;throw registry::Error(registry::Code::Uncertain);}throw registry::Error(failure);}};
-    try {
-        ensure(!::fchmod(fd.value,0600));
-        qsizetype written=0;
-        while(written<b.size()) {
-            auto n=::write(fd.value,b.constData()+written,b.size()-written);
-            if(n<0&&errno==EINTR)continue;ensure(n>0);written+=n;
-        }
-        lock.check("before-file-sync");ensure(!::fsync(fd.value));
-        lock.check("before-rename");parent.check();
-        matchSnapshot(parent,name,expected);
-        struct stat staged{};registry::require(!::fstat(fd.value,&staged)&&staged.st_nlink==0&&
-            mail::draft_detail::equalFileBytes(fd.value,bytes),registry::Code::Conflict);
-        if(expected.identity){
-            // The write lock covers participating processes. Linux cannot
-            // atomically replace an existing name directly from an FD, so an
-            // uncooperative same-UID actor may still race link versus rename.
-            const auto temporary="."+str(uuid())+".tmp";
-            registry::require(!mail::draft_detail::linkFileAt(fd.value,parent.fd(),temporary),registry::Code::Conflict);
-            registry::require(mail::draft_detail::sameFileAt(parent.fd(),temporary,fd.value)&&
-                mail::draft_detail::equalFileBytes(fd.value,bytes),registry::Code::Conflict);
-            // Recheck the decision's destination after exposing the source too.
-            // This narrows the unprotected interval; it is not an atomic CAS.
-            matchSnapshot(parent,name,expected);
-            publication(::renameat(parent.fd(),temporary.c_str(),parent.fd(),name.c_str()),registry::Code::Io);
-        }else publication(mail::draft_detail::linkFileAt(fd.value,parent.fd(),name),registry::Code::Conflict);
-        renamed=true;
-        lock.check("after-rename");confirmed();lock.check("before-dir-sync");parent.check();confirmed();
-        registry::require(!::fsync(parent.fd()),registry::Code::Uncertain);
-        lock.check("after-dir-sync");parent.check();confirmed();
-    }catch(...){
-        // Never remove another actor's file by an uncertain staging name. An
-        // anonymous inode is released automatically; an exposed source link
-        // left by a failed replacement is retained for manual review.
-        if(renamed)throw registry::Error(registry::Code::Uncertain);
-        throw;
-    }
-}
-void publishGeneration(const registry::io::Directory& rules,const std::string& id,const Obj& data,const AccountLock& lock) {
-    const auto bytes=QJsonDocument(data).toJson(QJsonDocument::Compact);ensure(bytes.size()<=qsizetype(maxFile));
-    const auto view=std::string_view(bytes.constData(),std::size_t(bytes.size()));
-    lock.check("before-write");rules.check();
-    Fd file(registry::io::checkedDescriptor(mail::draft_detail::anonymousFile(rules.fd())));
-    bool renamed=false;
-    try{
-        registry::require(!::fchmod(file.value,0600),registry::Code::Permission);
-        qsizetype offset=0;
-        while(offset<bytes.size()){auto n=::write(file.value,bytes.constData()+offset,bytes.size()-offset);
-            if(n<0&&errno==EINTR)continue;registry::require(n>0,registry::Code::Io);offset+=n;}
-        lock.check("before-file-sync");registry::require(!::fsync(file.value),registry::Code::Io);
-        lock.check("before-rename");rules.check();
-        struct stat prepared{};registry::require(!::fstat(file.value,&prepared)&&prepared.st_nlink==0&&
-            mail::draft_detail::equalFileBytes(file.value,view),registry::Code::Conflict);
-        // No generation directory exists until preparation and target checks
-        // succeed. Pre-commit selection failures therefore need no unsafe
-        // stat-then-unlink cleanup to leave the existing sidecars unchanged.
-        auto generation=rules.exclusiveChild(id);
-        if(mail::draft_detail::linkFileAt(file.value,generation.fd(),"rules.json")){
-            if(errno==EIO){renamed=true;throw registry::Error(registry::Code::Uncertain);}
-            throw registry::Error(registry::Code::Conflict);
-        }
-        renamed=true;
-        auto confirmed=[&]{generation.check();registry::require(mail::draft_detail::sameFileAt(generation.fd(),"rules.json",file.value)&&
-            mail::draft_detail::equalFileBytes(file.value,view),registry::Code::Uncertain);};
-        lock.check("after-rename");confirmed();lock.check("before-dir-sync");confirmed();
-        registry::require(!::fsync(generation.fd()),registry::Code::Uncertain);
-        lock.check("after-dir-sync");confirmed();
-    }catch(...){if(renamed)throw registry::Error(registry::Code::Uncertain);throw;}
-}
-
 QString version(const Obj& data) {return data.value("version").toString();}
 bool validId(const QString& s){ return s.size()==36 && QUuid(s).toString(QUuid::WithoutBraces)==s && !QUuid(s).isNull(); }
 QString stamp(const fs::path& p) {
@@ -416,7 +329,11 @@ bool Account::sameTarget() const {
     }catch(const registry::Error& error){if(error.code==registry::Code::Resource)throw;return false;}
 }
 bool Account::writable() const {
-    try{return sameTarget()&&locator->resolve(account).writable;}
+    try{
+        if(!locator->format2()||!sameTarget()||!locator->resolve(account).writable)return false;
+        checkBox(*this);
+        return true;
+    }
     catch(const registry::Error& error){if(error.code==registry::Code::Resource)throw;return false;}
 }
 fs::path Account::source(const QString& relative) const {
@@ -532,74 +449,108 @@ std::optional<fs::path> Account::confirmDraft(const DraftReceipt& receipt) const
     return proof.folder/proof.name;
 }
 
+struct Approval {
+    AccountReference target;
+    Obj dependencies,head,values,folders,branches,scope;
+    QString operationId,decision;
+};
 namespace {
-Obj readBook(const Account& account,QString id,JsonSnapshot* current=nullptr) {
-    if(id.isEmpty()){
-        auto observed=snapshot(account.base/"rules/current.json",true);auto ptr=observed.object;
-        if(current)*current=std::move(observed);
-        if(ptr.isEmpty())return {{"rules",Arr{}},{"autoIn",false},{"autoOut",false}};
-        id=version(ptr);
+generation::Stream boxStream(const Account& a) {
+    const auto p=a.storage.profileId;
+    return {a.base/"meta",a.locator->config()/"profiles"/str(p)/"checks",p,
+        a.locator->installationId(),"box/"+pathString(a.base.filename())};
+}
+
+void knownFields(const Obj& object,std::initializer_list<const char*> allowed) {
+    for(auto it=object.begin();it!=object.end();++it)
+        registry::require(std::any_of(allowed.begin(),allowed.end(),[&](auto name){return it.key()==name;}));
+}
+void checkState(const Obj& o,const QString& owner) {
+    knownFields(o,{"format","owner","version","items","undo","seen"});
+    registry::require(o["format"]==1&&o["owner"]==owner&&validId(version(o))&&o["items"].isObject());
+    auto rows=[](const Obj& items,bool before){
+        for(auto it=items.begin();it!=items.end();++it){
+            if(before&&it.value().isNull())continue;
+            const auto row=it.value().toObject();
+            knownFields(row,{"source","origin","folder","read","mark","color","memo"});
+            const auto origin=row["origin"].toString(),source=row["source"].toString();
+            registry::require((it.key()==origin||validId(it.key()))&&origin.size()==64&&
+                safeRelative(source)&&source.contains('/')&&safeRelative(row["folder"].toString()));
+            for(auto flag:{"read","mark"})registry::require(!row.contains(flag)||row[flag].isBool());
+            for(auto text:{"color","memo"})registry::require(!row.contains(text)||row[text].isString());
+        }
+    };
+    const auto items=o["items"].toObject();
+    rows(items,false);
+    if(o.contains("seen")){
+        registry::require(o["seen"].isObject());
+        for(auto id:o["seen"].toObject())registry::require(validId(id.toString()));
     }
-    ensure(validId(id));
-    auto data=json(account.base/"rules"/str(id)/"rules.json");
-    ensure(version(data)==id && data["format"]==1 && data["rules"].isArray() &&
-           data["owner"]==pathString(account.account.filename()));
-    return data;
+    if(!o.contains("undo"))return;
+    const auto journal=o["undo"].toObject();
+    const auto before=journal["before"].toObject(),after=journal["after"].toObject();
+    registry::require(journal.size()==4&&validId(journal["run"].toString())&&journal["rules"].isString()&&
+                      before.keys()==after.keys()&&!after.isEmpty()&&before!=after);
+    rows(before,true);rows(after,false);
+    for(auto it=after.begin();it!=after.end();++it)
+        registry::require(items.value(it.key())==it.value()&&before.value(it.key())!=it.value());
 }
-}
-Obj Account::book(QString id) const {
-    registry::require(sameTarget(),registry::Code::Reconfirm);return readBook(*this,std::move(id));
-}
-QStringList Account::history() const {
-    QStringList out;
-    auto cur=book();
-    while(!version(cur).isEmpty()) {
-        const auto id=version(cur);
-        ensure(!out.contains(id) && out.size()<10000);
-        out<<id;
-        auto prev=cur["previous"].toString();
-        if(prev.isEmpty())break;
-        cur=book(prev);
+void checkBook(const Obj& book,const QString& owner,const QString& id) {
+    knownFields(book,{"format","owner","version","previous","time","rules","bindings","imports","autoIn","autoOut"});
+    registry::require(version(book)==id&&book["format"]==1&&book["rules"].isArray()&&book["owner"]==owner&&
+        book["previous"].isString()&&book["bindings"].isObject());
+    for(auto flag:{"autoIn","autoOut"})registry::require(!book.contains(flag)||book[flag].isBool());
+    registry::require(!book.contains("time")||book["time"].isString());
+    registry::require(!book.contains("imports")||book["imports"].isObject());
+    for(auto item:book["imports"].toObject()){
+        const auto record=item.toObject();
+        knownFields(record,{"base","checksum","encoding","rawBase64","decisions"});
+        registry::require(record["base"].isArray()&&record["checksum"].isString()&&record["encoding"].isString()&&
+            record["rawBase64"].isString()&&record["decisions"].isArray());
     }
-    return out;
-}
-bool pending(const Obj& book){
-    for(auto v:book["rules"].toArray()){
-        const auto r=v.toObject();
-        if(!r["error"].toString().isEmpty()&&!r["excluded"].toBool())return true;
-    }
-    return false;
-}
-void Account::save(Obj data) const {
-    AccountLock lock(*this);
-    JsonSnapshot current;const auto previous=version(readBook(*this,{},&current));
-    ensure(version(data)==previous && data["rules"].isArray());
-    const auto registry=folders();
-    const auto names=registry.keys();
-    ensure(!(pending(data)&&(data["autoIn"].toBool()||data["autoOut"].toBool())));
     QSet<QString> ids;
-    for(auto v:data["rules"].toArray()) {
-        const auto r=v.toObject();
-        const auto id=r["id"].toString();
-        ensure(!id.isEmpty()&&!ids.contains(id));ids.insert(id);
-        if(r["error"].toString().isEmpty()&&!r["excluded"].toBool())
-            ensure(validate(r,names).isEmpty());
+    for(const auto value:book["rules"].toArray()){
+        const auto rule=value.toObject();
+        knownFields(rule,{"id","name","enabled","direction","mode","next","line","raw","excluded",
+            "error","unresolved","condition","actions","sourceKey","slot"});
+        const auto ruleId=rule["id"].toString();
+        registry::require(!ruleId.isEmpty()&&!ids.contains(ruleId));ids.insert(ruleId);
     }
-    const auto id=uuid();
-    data["format"]=1;data["owner"]=pathString(account.filename());
-    data["bindings"]=targets(data,registry);
-    data["previous"]=previous;data["version"]=id;
-    const auto injected=mail::runtime::injectedTime();
-    data["time"]=(injected?QDateTime::fromSecsSinceEpoch(*injected).toUTC():QDateTime::currentDateTimeUtc()).toString(Qt::ISODateWithMs);
-    lock.check("before-rules-directory");
-    auto rules=lock.base.child("rules",true);
-    // A failed generation is retained. A stat followed by name-based removal
-    // cannot prove that the same directory still occupies that name.
-    publishGeneration(rules,str(id),data,lock);
-    publish(rules,"current.json",{{"version",id}},lock,current);
+    const auto bindings=book["bindings"].toObject();
+    for(auto it=bindings.begin();it!=bindings.end();++it)
+        registry::require(safeRelative(it.key())&&!it.value().toString().isEmpty());
+    registry::require(targets(book,bindings)==bindings);
 }
-namespace {
-Obj readFolders(const Account& selected,const JsonSnapshot& observed) {
+// B is one logical snapshot. Never obtain folders, rules and state from
+// different tips, even while another process changes the selected account.
+struct BoxRead {
+    const Account& account;
+    std::optional<generation::Stream> stream;
+    generation::Snapshot snapshot;
+    explicit BoxRead(const Account& a):account(a) {
+        if(a.locator->format2()){
+            stream=boxStream(a);
+            snapshot=generation::inspect(*stream);
+            (void)snapshot.head();
+        }else registry::require(!a.storage.writable,registry::Code::Reconfirm);
+    }
+    BoxRead(const Account& a,generation::Stream s,generation::Snapshot branches,const QString& chosen)
+        :account(a),stream(std::move(s)),snapshot(std::move(branches)) {
+        registry::require(snapshot.heads.contains(chosen),registry::Code::Reconfirm);
+        snapshot.heads={chosen};
+    }
+    Obj body(const QString& name) const {
+        if(stream)return generation::body(*stream,snapshot,name);
+        return json(account.base/(str(name)+".json"),true);
+    }
+    Obj state() const {
+        const auto o=body("state");
+        if(!o.isEmpty()||(stream&&!snapshot.values()["state"].isNull()))
+            checkState(o,pathString(account.account.filename()));
+        return o;
+    }
+};
+Obj readFolders(const Account& selected,const Obj& extra) {
     const auto& account=selected.account;const auto& storage=selected.storage;
     Obj result;
     std::vector<mail::Folder> all;
@@ -611,35 +562,217 @@ Obj readFolders(const Account& selected,const JsonSnapshot& observed) {
         auto name=pathString(f.path.lexically_relative(account));
         if(safeRelative(name))result[name]=stamp(f.path);
     }
-    const auto& extra=observed.object;
+    QSet<QString> ids;
     for(auto it=extra.begin();it!=extra.end();++it) {
-        ensure(safeRelative(it.key()) && validId(it.value().toString()));
-        if(!result.contains(it.key()) && result.contains(it.key().section('/',0,-2)))
-            result[it.key()]=it.value();
+        const auto id=it.value().toString();
+        ensure(safeRelative(it.key())&&it.key().contains('/')&&validId(id)&&!ids.contains(id));
+        for(const auto& part:it.key().split('/'))
+            ensure(!mail::native_detail::resourceDir(str(part))&&part!="受信ログ"&&part!="送信ログ"&&part!=".ggmail");
+        ensure(!result.contains(it.key())&&result.contains(it.key().section('/',0,-2)));
+        result[it.key()]=id;ids.insert(id);
     }
     return result;
 }
-JsonSnapshot readState(const Account& account) {
-    auto result=snapshot(account.base/"state.json",true);const auto& o=result.object;
-    ensure(o.isEmpty() || (o["format"]==1 && o["items"].isObject() && validId(version(o)) &&
-           o["owner"]==pathString(account.account.filename())));return result;
+struct RuleHistory {
+    Obj current{{"rules",Arr{}},{"autoIn",false},{"autoOut",false}};
+    Obj requested,restoredFrom;
+    QStringList ids;
+    QList<Account::RuleVersion> versions;
+};
+// Only a commit Ref or a checked migration inventory can authorize a
+// previous rule body. In particular an orphan object is never a fallback.
+RuleHistory books(const BoxRead& box,const QString& requested={}) {
+    const auto& a=box.account;
+    const auto owner=pathString(a.account.filename());
+    RuleHistory out;
+    QString id;
+    QMap<QString,Obj> refs,origins;
+    if(box.stream){
+        id=box.snapshot.values()["rules"].toObject()["id"].toString();
+        for(auto it=box.snapshot.commits.cbegin();it!=box.snapshot.commits.cend();++it){
+            const auto record=it.value();
+            const auto ref=record["values"].toObject()["rules"].toObject();
+            if(ref.isEmpty())continue;
+            const auto v=ref["id"].toString();
+            ensure(!refs.contains(v)||refs[v]==ref);
+            refs[v]=ref;
+            // The generation introducing the rule, not a later state-only save.
+            const auto parents=record["parents"].toArray();
+            if(parents.isEmpty()||(parents.size()==1&&box.snapshot.commits.value(
+               parents.first().toObject()["id"].toString())["values"].toObject()["rules"]!=ref))
+                origins[v]={{"type","generation"},{"ref",box.snapshot.refs.value(it.key())}};
+        }
+    }else id=version(json(a.base/"rules/current.json",true));
+    bool inventoryLoaded=false;
+    QSet<QString> seen;
+    while(!id.isEmpty()){
+        ensure(validId(id)&&!seen.contains(id)&&seen.size()<10000);
+        seen.insert(id);out.ids<<id;
+        Obj data;
+        if(box.stream){
+            if(!refs.contains(id)&&!inventoryLoaded){
+                inventoryLoaded=true;
+                auto inventory=migration2::inventory(a.locator->root());
+                for(const auto& [v,ref]:inventory.rules[pathString(a.base.filename())]){
+                    ensure(!refs.contains(v)&&v==ref["id"]);
+                    refs[v]=ref;origins[v]={{"type","importedRule"},{"ref",ref}};
+                }
+            }
+            ensure(refs.contains(id)&&origins.contains(id));
+            data=generation::readObject(*box.stream,refs[id]);
+        }else data=json(a.base/"rules"/str(id)/"rules.json");
+        checkBook(data,owner,id);
+        out.versions.append({id,data["time"].toString(),data["rules"].toArray().size()});
+        if(out.ids.size()==1)out.current=data;
+        if(id==requested){out.requested=data;out.restoredFrom=origins.value(id);}
+        id=data["previous"].toString();
+    }
+    ensure(requested.isEmpty()||!out.requested.isEmpty());
+    return out;
 }
+Obj checkContents(const BoxRead& box) {
+    const auto folders=readFolders(box.account,box.body("folders"));
+    const auto state=box.state();
+    for(auto item:state["items"].toObject())
+        registry::require(folders.contains(item.toObject()["folder"].toString()),registry::Code::Conflict);
+    const auto history=books(box);
+    auto rules=state["undo"].toObject()["rules"].toString();
+    registry::require(rules.isEmpty()||history.ids.contains(rules),registry::Code::Conflict);
+    return folders;
+}
+void checkBox(const Account& account) {
+    (void)checkContents(BoxRead(account));
+}
+std::shared_ptr<Approval> capture(const BoxRead& box,const Obj& folders) {
+    auto proof=std::make_shared<Approval>();
+    proof->target=box.account.reference();proof->folders=folders;
+    if(box.stream){
+        proof->head=box.snapshot.ref();proof->values=box.snapshot.values();
+        if(proof->target.storage.writable)
+            proof->dependencies=box.account.locator->validateWrite(box.account.storage,false);
+    }
+    return proof;
+}
+void checkApproval(const AccountLock& lock,const BoxRead& box,const Approval& proof) {
+    registry::require(box.stream&&proof.target==box.account.reference()&&proof.dependencies==lock.dependencies&&
+        proof.head==box.snapshot.ref()&&proof.values==box.snapshot.values()&&
+        proof.folders==readFolders(box.account,box.body("folders")),registry::Code::Conflict);
+}
+void saveBox(const AccountLock& lock,const BoxRead& box,generation::Change change,
+             const Approval& proof,const std::function<void()>& recheck={}) {
+    checkApproval(lock,box,proof);
+    change.evidence={{"target",lock.dependencies},{"head",proof.head},{"values",proof.values},
+        {"folders",key(proof.folders)},{"decision",proof.decision}};
+    if(!proof.scope.isEmpty())change.evidence["scope"]=proof.scope;
+    change.validate=[&]{
+        lock.check("validate-box");
+        registry::require(proof.folders==readFolders(box.account,box.body("folders")),registry::Code::Conflict);
+        if(recheck)recheck();
+    };
+    generation::commit(*box.stream,box.snapshot,std::move(change));
+}
+}
+std::pair<AccountReference,QStringList> Account::listEntry(const registry::Mailbox& listed,
+                                                          std::shared_ptr<registry::StorageLocator> locator) {
+    auto a=forListing(listed,std::move(locator));
+    // This row carries no authority to operate. The list producer already
+    // verified the registry. Pin only this mailbox while reading its B tip.
+    std::optional<registry::io::ReadLock> lock;
+    Obj extra;
+    if(listed.writable){
+        lock.emplace(registry::io::Directory(a.base.parent_path().parent_path(),false,true));
+        generation::Stream s{a.base/"meta",{},listed.profileId,{},"box/"+pathString(a.base.filename())};
+        const auto snapshot=generation::inspect(s);
+        if(snapshot.heads.size()==1&&snapshot.pending.isEmpty()&&snapshot.uncertain.isEmpty())
+            extra=generation::body(s,snapshot,"folders");
+        // For an interrupted save or a branch, only list the real folders.
+        // Selection opens the account for verification, never a provisional tip.
+    }else extra=json(a.base/"folders.json",true);
+    auto names=readFolders(a,extra).keys();
+    if(lock)lock->check();
+    a.selection_->check();
+    return {a.selection_->reference(listed),std::move(names)};
+}
+Obj Account::book(QString id) const {
+    registry::require(sameTarget(),registry::Code::Reconfirm);
+    auto history=books(BoxRead(*this),id);
+    return id.isEmpty()?history.current:history.requested;
+}
+QStringList Account::history() const {
+    registry::require(sameTarget(),registry::Code::Reconfirm);
+    return books(BoxRead(*this)).ids;
+}
+QList<Account::RuleVersion> Account::ruleVersions() const {
+    registry::require(sameTarget(),registry::Code::Reconfirm);
+    return books(BoxRead(*this)).versions;
+}
+bool pending(const Obj& book){
+    for(auto v:book["rules"].toArray()){
+        const auto r=v.toObject();
+        if(!r["error"].toString().isEmpty()&&!r["excluded"].toBool())return true;
+    }
+    return false;
+}
+std::shared_ptr<const Approval> Account::confirmChange() const {
+    BoxRead box(*this);
+    return capture(box,readFolders(*this,box.body("folders")));
+}
+void Account::save(Obj data,QString restoredVersion,std::shared_ptr<const Approval> approval) const {
+    AccountLock lock(*this);
+    BoxRead box(*this);
+    const auto history=books(box,restoredVersion);
+    const auto previous=version(history.current);
+    ensure(version(data)==previous&&history.ids.size()<10000);
+    if(!restoredVersion.isEmpty()){
+        ensure(restoredVersion!=previous);
+        data=history.requested;data["autoIn"]=false;data["autoOut"]=false;
+    }
+    ensure(data["rules"].isArray());
+    const auto folders=readFolders(*this,box.body("folders"));
+    if(!approval)approval=capture(box,folders);
+    const auto names=folders.keys();
+    ensure(!(pending(data)&&(data["autoIn"].toBool()||data["autoOut"].toBool())));
+    QSet<QString> ids;
+    for(auto v:data["rules"].toArray()) {
+        const auto r=v.toObject();
+        const auto id=r["id"].toString();
+        ensure(!id.isEmpty()&&!ids.contains(id));ids.insert(id);
+        if(r["error"].toString().isEmpty()&&!r["excluded"].toBool())
+            ensure(validate(r,names).isEmpty());
+    }
+    data["format"]=1;data["owner"]=pathString(account.filename());
+    data["bindings"]=targets(data,folders);
+    data["previous"]=previous;data["version"]=registry::newId();
+    const auto injected=mail::runtime::injectedTime();
+    data["time"]=(injected?QDateTime::fromSecsSinceEpoch(*injected).toUTC():QDateTime::currentDateTimeUtc()).toString(Qt::ISODateWithMs);
+    generation::Change change;
+    checkBook(data,pathString(account.filename()),version(data));
+    change.checkpoint=checkpoint_;change.objects={{"rules",data}};
+    if(!restoredVersion.isEmpty()){
+        change.kind="restore";change.restoredFrom=history.restoredFrom;
+    }
+    saveBox(lock,box,std::move(change),*approval,[&]{ensure(books(box,restoredVersion).ids==history.ids);});
 }
 Obj Account::folders() const {
-    registry::require(sameTarget(),registry::Code::Reconfirm);return readFolders(*this,snapshot(base/"folders.json",true));
+    registry::require(sameTarget(),registry::Code::Reconfirm);
+    return readFolders(*this,BoxRead(*this).body("folders"));
 }
 void Account::createFolder(QString relative) const {
     AccountLock lock(*this);
-    const auto observed=snapshot(lock.base,"folders.json",true);const auto existing=readFolders(*this,observed);
+    BoxRead box(*this);
+    auto extra=box.body("folders");
+    const auto existing=readFolders(*this,extra);
     ensure(safeRelative(relative) && relative.contains('/') &&
            existing.contains(relative.section('/',0,-2)) && !existing.contains(relative));
-    auto extra=observed.object;
-    extra[relative]=uuid();
-    publish(lock.base,"folders.json",extra,lock,observed);
+    extra[relative]=registry::newId();
+    (void)readFolders(*this,extra);
+    generation::Change change;
+    change.checkpoint=checkpoint_;change.objects={{"folders",extra}};
+    saveBox(lock,box,std::move(change),*capture(box,existing));
 }
 Obj Account::state() const{
     registry::require(sameTarget(),registry::Code::Reconfirm);
-    return readState(*this).object;
+    return BoxRead(*this).state();
 }
 namespace {
 bool contains(const Query& q,const QString& folder) {
@@ -703,7 +836,7 @@ void scan(const Account& account,const Query& q,const Obj& state,const Obj& regi
                 if(!q.ids.isEmpty()&&!q.ids.contains(id))continue;
                 auto s=items.value(id).toObject();
                 if(s.isEmpty())s={{"folder",original},{"origin",origin},{"source",rel}};
-                if(!registry.contains(s["folder"].toString())) s["folder"]=original;
+                ensure(registry.contains(s["folder"].toString()));
                 if(!contains(q,s["folder"].toString()))continue;
                 if(id==ids.last())visit({id,s,std::move(msg)});
                 else visit({id,s,msg});
@@ -716,53 +849,113 @@ void scan(const Account& account,const Query& q,const Obj& state,const Obj& regi
 QList<Row> Account::rows(const Query& q,int& errors) const {
     Job job;
     QList<Row> out;
-    scan(*this,q,state(),folders(),errors,job,[&](Row r){out.append(std::move(r));});
+    registry::require(sameTarget(),registry::Code::Reconfirm);
+    BoxRead box(*this);
+    scan(*this,q,box.state(),readFolders(*this,box.body("folders")),errors,job,[&](Row r){out.append(std::move(r));});
     return out;
 }
 bool changed(const Change& c){
     return c.plan.hold.isEmpty()&&!c.plan.hits.isEmpty()&&
            (c.before!=c.plan.after||!c.plan.copies.empty());
 }
-Preview Account::trial(const Query& q,const Obj& rules,Job& job,bool automatic) const {
-    auto registry=folders();
-    auto names=registry.keys();
-    const auto data=state();
-    if(rules.contains("bindings"))ensure(targets(rules,registry)==rules["bindings"].toObject());
+namespace {
+// Include the whole source file as well as the stable per-message id. A
+// replacement with identical text, or an edited attachment, also expires
+// approval. Stream the bytes and retain no mail or file name in checks/.
+QString inputDigest(const fs::path& path) {
+    auto file=mail::native_detail::openFile(path,false);
+    struct stat before{},after{},named{};
+    registry::require(file.fd>=0&&!::fstat(file.fd,&before)&&before.st_size>=0,registry::Code::Conflict);
+    QCryptographicHash digest(QCryptographicHash::Sha256);
+    off_t length=0;char buffer[65536];
+    for(;;){
+        auto n=::read(file.fd,buffer,sizeof buffer);if(n<0&&errno==EINTR)continue;
+        registry::require(n>=0&&n<=before.st_size-length,registry::Code::Conflict);
+        if(!n)break;
+        digest.addData(QByteArrayView(buffer,n));length+=n;
+    }
+    auto check=mail::native_detail::openFile(path,true);
+    registry::require(check.fd>=0&&length==before.st_size&&!::fstat(file.fd,&after)&&
+        !::fstat(check.fd,&named)&&unchanged(before,after)&&unchanged(after,named),registry::Code::Conflict);
+    return QString::number(before.st_dev)+"-"+QString::number(before.st_ino)+"-"+QString::fromLatin1(digest.result().toHex());
+}
+Preview evaluateTrial(const Account& selected,const Query& q,const Obj& rules,Job& job,bool automatic,
+                      const Obj& folders,const Obj& data,QString& decision) {
+    const auto names=folders.keys();
+    if(rules.contains("bindings"))ensure(targets(rules,folders)==rules["bindings"].toObject());
     Preview out;
     out.query=q;out.automatic=automatic;
-    out.registry=key(registry);out.rulesVersion=key(rules);out.stateVersion=key(data);
+    out.registry=key(folders);out.rulesVersion=key(rules);out.stateVersion=key(data);
+    QCryptographicHash digest(QCryptographicHash::Sha256);
+    std::set<fs::path> inputs;
+    auto include=[&](const fs::path& path){
+        if(!inputs.insert(path).second)return;
+        digest.addData(hash(QByteArrayView(path.native())).toLatin1());
+        digest.addData(inputDigest(path).toLatin1());
+    };
     int errors=0;
-    scan(*this,q,data,registry,errors,job,[&](Row r) {
+    scan(selected,q,data,folders,errors,job,[&](Row r) {
+        include(r.msg.file);
+        for(const auto& file:r.msg.attachments)include(file);
+        for(const auto& file:r.msg.html)include(file);
         auto plan=evaluate(r.msg,r.state,rules,names,r.msg.outgoing,automatic,true);
         if(!plan.hold.isEmpty())++out.held;
         else if(!plan.hits.isEmpty())++out.matched;
+        Arr copies;for(const auto& copy:plan.copies)copies.append(copy);
+        digest.addData(key({{"id",r.id},{"before",r.state},{"after",plan.after},{"copies",copies},
+            {"hold",plan.hold},{"hits",Arr::fromStringList(plan.hits)}}).toLatin1());
         Change c{r.id,QString::fromStdString(r.msg.subject),r.state,std::move(plan)};
         if(changed(c))++out.changed;
         out.items<<std::move(c);
     });
     out.cancelled=job.cancel.load();
     if(!out.cancelled)ensure(!errors && (q.ids.isEmpty() || q.ids.size()==out.items.size()));
+    auto ids=q.ids.values();ids.sort();
+    decision=key({{"folder",q.folder},{"recursive",q.recursive},{"selection",Arr::fromStringList(ids)},
+                  {"automatic",automatic},{"inputs",QString::fromLatin1(digest.result().toHex())},
+                  {"rules",out.rulesVersion},{"state",out.stateVersion},{"folders",out.registry}});
+    return out;
+}
+Preview recheckTrial(const BoxRead& box,const Preview& approved,Job& job) {
+    QString decision;
+    auto check=evaluateTrial(box.account,approved.query,books(box).current,job,approved.automatic,
+                             readFolders(box.account,box.body("folders")),box.state(),decision);
+    if(check.cancelled)return check;
+    registry::require(decision==approved.approval->decision&&check.registry==approved.registry&&
+        check.rulesVersion==approved.rulesVersion&&check.stateVersion==approved.stateVersion&&
+        check.items.size()==approved.items.size()&&check.changed==approved.changed,registry::Code::Conflict);
+    for(qsizetype i=0;i<check.items.size();++i) {
+        const auto& a=check.items[i];const auto& b=approved.items[i];
+        registry::require(a.id==b.id&&a.before==b.before&&a.subject==b.subject&&a.plan.after==b.plan.after&&
+               a.plan.copies==b.plan.copies&&a.plan.hold==b.plan.hold&&a.plan.hits==b.plan.hits,registry::Code::Conflict);
+    }
+    return check;
+}
+}
+Preview Account::trial(const Query& q,const Obj& rules,Job& job,bool automatic) const {
+    registry::require(sameTarget(),registry::Code::Reconfirm);
+    BoxRead box(*this);
+    auto proof=capture(box,readFolders(*this,box.body("folders")));
+    auto out=evaluateTrial(*this,q,rules,job,automatic,proof->folders,box.state(),proof->decision);
+    out.operationId=proof->operationId=registry::newId();
+    auto selection=q.ids.values();selection.sort();
+    proof->scope={{"folder",hash(q.folder.toUtf8())},{"recursive",q.recursive},{"automatic",automatic},
+                  {"selection",Arr::fromStringList(selection)}};
+    out.approval=std::move(proof);
     return out;
 }
 Result Account::apply(const Preview& preview,Job& job) const {
     ensure(!preview.cancelled && (preview.automatic==!preview.event.isEmpty()));
+    registry::require(preview.approval&&preview.operationId==preview.approval->operationId,registry::Code::Reconfirm);
+    const auto runId=preview.operationId;
     AccountLock lock(*this);
-    const auto observed=readState(*this);auto prev=observed.object;
-    const auto rules=book();
-    ensure(preview.rulesVersion==key(rules)&&preview.stateVersion==key(prev));
-    // Re-read the exact scope before committing. Detect additions, edits, changed
-    // subfolders or externally modified attachments. Never trust a caller's plan.
-    auto check=trial(preview.query,rules,job,preview.automatic);
-    if(check.cancelled)return {0,true};
-    registry::require(check.stateVersion==key(prev),registry::Code::Conflict);
-    ensure(check.registry==preview.registry&&check.items.size()==preview.items.size());
-    for(qsizetype i=0;i<check.items.size();++i) {
-        const auto& a=check.items[i];const auto& b=preview.items[i];
-        ensure(a.id==b.id && a.before==b.before && a.plan.after==b.plan.after &&
-               a.plan.copies==b.plan.copies && a.plan.hold==b.plan.hold && a.plan.hits==b.plan.hits);
-    }
+    BoxRead box(*this);
+    checkApproval(lock,box,*preview.approval);
+    auto prev=box.state();
+    const auto rules=books(box).current;
+    auto check=recheckTrial(box,preview,job);
+    if(check.cancelled)return {0,true,runId};
     Obj items=prev.value("items").toObject(), before,after;
-    const auto runId=uuid();
     int committed=0;
     for(const auto& c:check.items) {
         if(job.cancel)break;
@@ -772,44 +965,148 @@ Result Account::apply(const Preview& preview,Job& job) const {
             items[c.id]=c.plan.after; after[c.id]=c.plan.after;
         }
         for(auto copy:c.plan.copies){
-            const auto id=uuid();
+            const auto id=registry::newId();
+            registry::require(!items.contains(id),registry::Code::Conflict);
             before[id]=QJsonValue::Null;
             items[id]=copy; after[id]=copy;
         }
         ++committed;
     }
-    if(job.cancel&&!committed)return {0,true};
-    if(!committed&&preview.event.isEmpty())return {};
+    if(job.cancel&&!committed)return {0,true,runId};
+    if(!committed&&preview.event.isEmpty())return {0,false,runId};
     if(!preview.event.isEmpty()){
         auto seen=prev["seen"].toObject();
         ensure(!seen.contains(preview.event));
         seen[preview.event]=runId; prev["seen"]=seen;
     }
-    if(committed) {
-        // Journal and current state share one atomic rename, so neither can be
-        // published without the other. Keep the last reversible batch.
+    if(committed)
         prev["undo"]=Obj{{"run",runId},{"rules",version(rules)},{"before",before},{"after",after}};
-    }
     prev["format"]=1;prev["owner"]=pathString(account.filename());prev["version"]=runId;
     prev["items"]=items;
-    ensure(key(folders())==preview.registry);
-    publish(lock.base,"state.json",prev,lock,observed);
-    return {committed,job.cancel.load()};
+    generation::Change change;
+    checkState(prev,pathString(account.filename()));
+    change.checkpoint=checkpoint_;change.id=runId;change.objects={{"state",prev}};
+    saveBox(lock,box,std::move(change),*preview.approval,[&]{
+        Job validation;
+        (void)recheckTrial(box,preview,validation);
+    });
+    return {committed,job.cancel.load(),runId};
 }
-int Account::undo() const {
+UndoConfirmation Account::confirmUndo() const {
+    BoxRead box(*this);
+    const auto data=box.state();
+    UndoConfirmation result;
+    auto proof=capture(box,readFolders(*this,box.body("folders")));
+    proof->decision=key(data);
+    result.approval_=std::move(proof);result.journal_=data["undo"].toObject();result.version_=version(data);
+    return result;
+}
+int Account::undo(const UndoConfirmation& confirmed) const {
+    registry::require(confirmed.available()&&confirmed.approval_,registry::Code::Reconfirm);
     AccountLock lock(*this);
-    const auto observed=readState(*this);auto data=observed.object;
-    auto undo=data["undo"].toObject();
+    BoxRead box(*this);
+    checkApproval(lock,box,*confirmed.approval_);
+    auto approved=[&]{
+        const auto data=box.state();
+        registry::require(version(data)==confirmed.version_&&data["undo"]==confirmed.journal_&&
+            key(data)==confirmed.approval_->decision,registry::Code::Conflict);
+        return data;
+    };
+    auto data=approved();
+    const auto& undo=confirmed.journal_;
     auto items=data["items"].toObject(),after=undo["after"].toObject(),before=undo["before"].toObject();
-    ensure(!after.isEmpty()&&before.keys()==after.keys());
+    ensure(validId(undo["run"].toString())&&!after.isEmpty()&&before.keys()==after.keys());
     for(auto it=before.begin();it!=before.end();++it){
         ensure(items[it.key()]==after[it.key()]);
         if(it.value().isNull())items.remove(it.key());
         else items[it.key()]=it.value();
     }
-    data.remove("undo");data["items"]=items;data["version"]=uuid();
-    publish(lock.base,"state.json",data,lock,observed);
+    data.remove("undo");data["items"]=items;data["version"]=registry::newId();
+    generation::Change change;
+    checkState(data,pathString(account.filename()));
+    change.checkpoint=checkpoint_;change.objects={{"state",data}};
+    saveBox(lock,box,std::move(change),*confirmed.approval_,[&]{(void)approved();});
     return before.size();
+}
+std::shared_ptr<const Approval> Account::confirmResolution(const generation::Snapshot& expected) const {
+    auto approval=std::make_shared<Approval>();
+    approval->target=reference();
+    approval->dependencies=locator->validateWrite(storage,false);
+    const auto stream=boxStream(*this);
+    const auto current=generation::inspect(stream);
+    registry::require(current.heads.size()>1&&current.pending.isEmpty()&&current.uncertain.isEmpty()&&
+        current.heads==expected.heads&&current.refs==expected.refs&&current.commits==expected.commits,
+        registry::Code::Conflict);
+    for(const auto& head:current.heads){
+        const BoxRead selected(*this,stream,current,head);
+        approval->branches[head]=Obj{{"ref",current.refs.value(head)},{"folders",key(checkContents(selected))}};
+    }
+    return approval;
+}
+generation::Snapshot Account::resolveBranch(const generation::Snapshot& expected,const QString& chosen,
+                                           std::shared_ptr<const Approval> approval) const {
+    registry::require(approval&&approval->branches.contains(chosen),registry::Code::Reconfirm);
+    AccountLock lock(*this,{},true);
+    const auto observed=confirmResolution(expected);
+    registry::require(approval->target==observed->target&&approval->dependencies==lock.dependencies&&
+        observed->dependencies==lock.dependencies&&approval->branches==observed->branches,registry::Code::Conflict);
+    const auto stream=boxStream(*this);
+    const BoxRead selected(*this,stream,expected,chosen);
+    const auto folders=checkContents(selected);
+    generation::Change change;
+    change.kind="resolve";change.chosen=chosen;change.checkpoint=checkpoint_;
+    change.evidence={{"target",lock.dependencies},{"branches",approval->branches},{"decision",chosen},
+        {"values",selected.snapshot.values()},{"folders",key(folders)}};
+    change.validate=[&]{
+        lock.check("validate-resolution");
+        registry::require(checkContents(selected)==folders,registry::Code::Conflict);
+    };
+    return generation::commit(stream,expected,std::move(change));
+}
+generation::Result Account::verifyOperation(const QString& id,bool complete,bool abort) const {
+    registry::require(registry::uuid4(id)&&sameTarget()&&locator->format2(),registry::Code::Reconfirm);
+    const auto stream=boxStream(*this);
+    if(!complete&&!abort)return generation::verify(stream,id);
+    AccountLock lock(*this,{},true);
+    registry::io::Directory checks(stream.checks,false,true);
+    const auto record=checks.read(str(id)+".json");
+    registry::require(record.has_value(),registry::Code::Uncertain);
+    const auto evidence=generation::parse(*record)["evidence"].toObject();
+    // Verification reconstructs the approved trial against its original
+    // parent. It never invokes apply or allocates replacement copy IDs.
+    auto validate=[&]{
+        lock.check("validate-verification");checks.check();
+        registry::require(checks.read(str(id)+".json")==record&&evidence["target"]==lock.dependencies,registry::Code::Reconfirm);
+        if(abort)return;
+        const auto ref=evidence["values"].toObject()["folders"].toObject();
+        const auto extra=ref.isEmpty()?Obj{}:generation::readObject(stream,ref);
+        const auto folders=readFolders(*this,extra);
+        registry::require(evidence["folders"]==key(folders),registry::Code::Reconfirm);
+        if(!evidence.contains("scope"))return;
+        auto original=generation::inspect(stream);
+        const auto parent=evidence["head"].toObject();
+        const auto prior=parent["id"].toString();
+        registry::require(original.heads==QStringList{id}&&original.pending.isEmpty()&&
+            (original.uncertain.isEmpty()||original.uncertain==QStringList{id})&&
+            original.commits.value(id)["parents"].toArray()==Arr{parent}&&original.refs.value(prior)==parent,
+            registry::Code::Reconfirm);
+        original.uncertain.clear();original.heads={prior};
+        original.commits.remove(id);original.refs.remove(id);
+        const BoxRead box(*this,stream,std::move(original),prior);
+        registry::require(box.snapshot.values()==evidence["values"],registry::Code::Reconfirm);
+        const auto scope=evidence["scope"].toObject();
+        knownFields(scope,{"folder","recursive","automatic","selection"});
+        Query q;
+        for(auto it=folders.begin();it!=folders.end();++it)
+            if(hash(it.key().toUtf8())==scope["folder"])q.folder=it.key();
+        q.recursive=scope["recursive"].toBool();
+        for(auto item:scope["selection"].toArray())q.ids.insert(item.toString());
+        Job job;QString decision;
+        (void)evaluateTrial(*this,q,books(box).current,job,scope["automatic"].toBool(),folders,box.state(),decision);
+        registry::require(decision==evidence["decision"],registry::Code::Reconfirm);
+    };
+    validate();
+    return generation::verify(stream,id,complete,abort,validate);
 }
 Result Account::onCommit(Event type,const QString& id,const QString& eventId) const {
     const bool send=type==Event::AcceptedSent;

@@ -19,7 +19,8 @@
   gg_work="$(mktemp -d)"
   export HOME="$gg_work/home" XDG_CONFIG_HOME="$gg_work/config" XDG_DATA_HOME="$gg_work/data"
   export XDG_CACHE_HOME="$gg_work/cache" XDG_STATE_HOME="$gg_work/state" XDG_RUNTIME_DIR="$gg_work/run"
-  mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
+  export TMPDIR="$gg_work/tmp"
+  mkdir -p "$TMPDIR" "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
   export DBUS_SESSION_BUS_ADDRESS="unix:path=$gg_work/no-session-bus"
   export QT_QPA_PLATFORM=offscreen LANG=C.UTF-8 LC_ALL=C.UTF-8
   cmake --preset debug
@@ -29,4 +30,4 @@
 )
 ```
 
-必須14件は既存の `native, draft, store, engine, rules_import, filestore, migration, editor, filterui, ui_ja, ui_en, ui_zh, import_zip` と作業003の `account_store` です。CI の JUnit 検証で名前と成功を確認します。デモは `./build/debug/mail-files --demo --lang ja` を使います。作業004以降は、前段のレビュー・CI成功・main統合後の別依頼で行います。
+必須18件は既存の `native, draft, store, engine, rules_import, filestore, migration, editor, filterui, ui_ja, ui_en, ui_zh, import_zip` と作業003の `account_store, generation_store, generation_recovery, generation_migration, generation_ui` です。CI の JUnit 検証で名前と成功を確認します。デモは `./build/debug/mail-files --demo --lang ja` を使います。作業004以降は、前段のレビュー・CI成功・main統合後の別依頼で行います。

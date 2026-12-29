@@ -1,21 +1,20 @@
 #include "migration.hpp"
+#include "generation_fixture.hpp"
 #include <QTemporaryDir>
 #include <iostream>
 #include <fstream>
 using namespace gg;
 #define VERIFY(op) do{if(!(op))throw __LINE__;}while(false)
 void synthetic(){
-    QTemporaryDir d;
-    auto account=fs::path(d.path().toStdString())/"MailData"/"Local";
-    mail::initialize(account.parent_path());
-    Account a(account);
+    generation_fixture::Fixture f;
+    auto a=f.account();
     a.createFolder("受信/Billing");
     Source s{"Local","New\n\t\"From:\" が \"a\" を含む\n\t→ \"Billing\"に移動する\n",{}};
     auto input=parse(s.bytes,a.folders().keys(),"UTF-8");
     VERIFY(input.rules.size()==1);
     Migration initial(a.book(),s,input);
     VERIFY(initial.rows.size()==1&&initial.rows.first().choice==1&&!initial.identical);
-    VERIFY(!fs::exists(a.base/"rules"));
+    VERIFY(!fs::exists(a.base/"rules")&&a.history().isEmpty());
     a.save(initial.candidate());
     auto user=a.book();
     Arr rules=user["rules"].toArray();
@@ -83,6 +82,7 @@ void acceptance(const fs::path& root,QString zip){
     std::cout<<"Read-only trial: total="<<total<<" matched="<<hits<<" held="<<held<<" would_change="<<moves<<"\n";
 }
 int main(int argc,char** argv) {
+    ::umask(0077);
     QCoreApplication app(argc,argv);
     try {synthetic(); if(argc==3)acceptance(argv[1],QString::fromLocal8Bit(argv[2]));}
     catch(int n){std::cerr<<"Migration check failed at "<<n<<"\n";return 1;}

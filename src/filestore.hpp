@@ -1,5 +1,6 @@
 #pragma once
 #include "filters.hpp"
+#include "generation_store.hpp"
 #include "store.hpp"
 #include "application/storage_locator.hpp"
 #include <QSet>
@@ -30,7 +31,10 @@ struct Change {
     Obj before;
     Plan plan;
 };
+struct Approval;
 struct Preview {
+    QString operationId;
+    std::shared_ptr<const Approval> approval;
     QString rulesVersion,stateVersion,registry;
     Query query;
     QList<Change> items;
@@ -39,7 +43,7 @@ struct Preview {
     bool automatic=false;
     bool cancelled=false;
 };
-struct Result { int committed=0; bool cancelled=false; };
+struct Result { int committed=0; bool cancelled=false; QString operationId; };
 
 // Listing entries carry identities, never directory descriptors. Opening an
 // entry revalidates all of them before an editor or worker owns an Account.
@@ -49,6 +53,16 @@ struct AccountReference {
     registry::Identity rootIdentity;
     std::optional<registry::Identity> legacyIdentity,baseIdentity,draftIdentity;
     bool operator==(const AccountReference&) const;
+};
+// Keeps the approved run and exact B references across the modal question.
+// Confirmation does not own a write lock or keep any descriptor open.
+class UndoConfirmation {
+    std::shared_ptr<const Approval> approval_;
+    Obj journal_;
+    QString version_;
+    friend class Account;
+public:
+    bool available() const {return !journal_.isEmpty();}
 };
 class DraftReceipt {
     struct State;
@@ -81,6 +95,10 @@ public:
     // Only for a temporary listing row obtained from locator->list(). Reads,
     // reference capture and every operation still validate the full registry.
     static Account forListing(const registry::Mailbox&,std::shared_ptr<registry::StorageLocator>);
+    // Display-only metadata for a single row from locator->list(). The
+    // selected Account must still be opened with the validated constructor.
+    static std::pair<AccountReference,QStringList> listEntry(const registry::Mailbox&,
+                                                            std::shared_ptr<registry::StorageLocator>);
     AccountReference reference() const;
     // Accept only identity additions pinned by this Account's exclusive
     // creation. The returned reference does not assert that a write succeeded.
@@ -95,14 +113,22 @@ public:
     std::optional<AccountReference> draftReference(const DraftReceipt&) const;
     Obj book(QString version={}) const;
     QStringList history() const;
-    void save(Obj book) const;
+    struct RuleVersion { QString id,time;qsizetype count=0; };
+    QList<RuleVersion> ruleVersions() const;
+    std::shared_ptr<const Approval> confirmChange() const;
+    void save(Obj book,QString restoredVersion={},std::shared_ptr<const Approval> approval={}) const;
     Obj folders() const;
     void createFolder(QString relative) const;
     Obj state() const;
     QList<Row> rows(const Query&,int& errors) const;
     Preview trial(const Query&,const Obj& rules,Job& job,bool simulateAuto=false) const;
     Result apply(const Preview&,Job& job) const;
-    int undo() const;
+    UndoConfirmation confirmUndo() const;
+    int undo(const UndoConfirmation&) const;
+    std::shared_ptr<const Approval> confirmResolution(const generation::Snapshot& expected) const;
+    generation::Snapshot resolveBranch(const generation::Snapshot& expected,const QString& chosen,
+                                       std::shared_ptr<const Approval> approval) const;
+    generation::Result verifyOperation(const QString& id,bool complete=false,bool abort=false) const;
     // Called by local delivery AFTER durable storage. Only a fresh INBOX arrival
     // or an accepted and filed submission is eligible; never called by reload().
     enum class Event { NewInbox, AcceptedSent, InitialSync, Resync, Draft, Copy, Pending };

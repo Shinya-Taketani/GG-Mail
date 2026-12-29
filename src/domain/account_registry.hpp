@@ -34,12 +34,10 @@ struct Mailbox {
 class MailboxConfirmation {
     friend class StorageLocator;
     fs::path root_,config_;
-    Identity rootIdentity_,configIdentity_;
     QString token_,profileId_,accountId_,installationId_;
     int revision_=0;
-    QByteArray manifest_;
+    QJsonObject evidence_;
     std::optional<std::string> legacyName_;
-    std::optional<Identity> accountIdentity_,baseIdentity_,draftsIdentity_;
     MailboxConfirmation()=default;
 public:
     MailboxConfirmation(const MailboxConfirmation&)=default;

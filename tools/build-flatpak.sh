@@ -14,6 +14,8 @@ import sys
 root, destination = map(Path, sys.argv[1:])
 files = (
     "CMakeLists.txt", "data/org.example.KubuntuMailFiles.desktop",
+    "src/generation_store.hpp", "src/generation_store.cpp", "src/adapters/catalog.hpp", "src/adapters/catalog.cpp",
+    "src/generation_migration.hpp", "src/generation_migration.cpp", "src/generation_ui.hpp", "src/generation_ui.cpp",
     "src/main.cpp", "src/mainwindow.ui", "src/types.hpp", "src/native.hpp",
     "src/draft.hpp", "src/store.hpp", "src/filters.hpp", "src/engine.cpp",
     "src/import.cpp", "src/filestore.hpp", "src/filestore.cpp",

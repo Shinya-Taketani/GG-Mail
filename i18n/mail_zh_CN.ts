@@ -351,6 +351,58 @@
             <source>移行できる設定が見つからないか、検査が取り消されました。</source>
             <translation>未找到可导入的规则，或检查已取消。</translation>
         </message>
+        <message>
+            <source>振り分け履歴が変わりました。最新の内容を確認してから取り消してください。</source>
+            <translation>筛选历史已更改。请查看最新内容后再撤销。</translation>
+        </message>
+        <message>
+            <source>適用結果が不明です。コピーを再実行せず、結果を確認してください。</source>
+            <translation>应用结果未知。请检查结果，勿重复复制。</translation>
+        </message>
+        <message>
+            <source>変更は保存されていません。条件を確認して再試行してください。</source>
+            <translation>更改未保存。请检查条件并重试。</translation>
+        </message>
+        <message>
+            <source>操作 ID %1</source>
+            <translation>操作 ID %1</translation>
+        </message>
+        <message>
+            <source>結果を確認</source>
+            <translation>检查结果</translation>
+        </message>
+        <message>
+            <source>準備中の操作を中止しますか？</source>
+            <translation>是否中止准备中的操作？</translation>
+        </message>
+        <message>
+            <source>保存済みです。現在この版が使われています。</source>
+            <translation>已保存。当前正在使用此版本。</translation>
+        </message>
+        <message>
+            <source>保存済みです。現在は別の版が使われています。</source>
+            <translation>已保存。当前正在使用其他版本。</translation>
+        </message>
+        <message>
+            <source>まだ結果を確定できません。保存先と履歴で確認してください。</source>
+            <translation>结果仍不确定。请查看存储位置和历史记录。</translation>
+        </message>
+        <message>
+            <source>前の50件</source>
+            <translation>上50条</translation>
+        </message>
+        <message>
+            <source>次の50件</source>
+            <translation>下50条</translation>
+        </message>
+        <message>
+            <source>もう一度試行</source>
+            <translation>重新试行</translation>
+        </message>
+        <message>
+            <source>現在の移動先とコピー先を確認してください。</source>
+            <translation>请确认当前移动和复制的目标位置。</translation>
+        </message>
     </context>
     <context>
         <name>Filters</name>
@@ -1132,6 +1184,191 @@
         <message>
             <source>保存結果を確認する情報が不足しています。入力内容を読み取り専用で保持しています。重複を防ぐため保存と保存先変更を停止しています。取消で閉じることができます。</source>
             <translation>确认保存结果所需的信息不足。输入内容以只读方式保留。为防止重复，已停止保存和更改保存位置。您可以点击取消关闭。</translation>
+        </message>
+        <message>
+            <source>設定</source>
+            <translation>设置</translation>
+        </message>
+        <message>
+            <source>保存先と履歴</source>
+            <translation>存储位置和历史记录</translation>
+        </message>
+        <message>
+            <source>旧形式は読み取り専用です。設定から別の保存先へ移行してください。</source>
+            <translation>旧格式为只读。请在设置中迁移至其他位置。</translation>
+        </message>
+        <message>
+            <source>保存結果が不明です。保存先と履歴で結果を確認してください。</source>
+            <translation>保存结果未知。请查看存储位置和历史记录。</translation>
+        </message>
+    </context>
+    <context>
+        <name>Storage</name>
+        <message>
+            <source>保存先と履歴</source>
+            <translation>存储位置和历史记录</translation>
+        </message>
+        <message>
+            <source>照合できません。保存先を保全し、実体、アクセス権、空き容量と履歴を確認してください。</source>
+            <translation>验证失败。请保留数据，检查存储位置、权限、可用空间和历史记录。</translation>
+        </message>
+        <message>
+            <source>照合中</source>
+            <translation>正在验证</translation>
+        </message>
+        <message>
+            <source>保存先の検査が終わるまでお待ちください。</source>
+            <translation>请等待存储位置检查完成。</translation>
+        </message>
+        <message>
+            <source>旧版を終了してください。移行元は変更されません。新しい保存先での変更は旧版に戻せません。</source>
+            <translation>请退出旧版应用程序。源数据保持不变。新位置的更改无法传回旧版。</translation>
+        </message>
+        <message>
+            <source>移行元または退避先（新設時は空欄）</source>
+            <translation>源位置或备份（新建时留空）</translation>
+        </message>
+        <message>
+            <source>別の空の保存先</source>
+            <translation>另一个空位置</translation>
+        </message>
+        <message>
+            <source>新設・移行・復元の内容を確認</source>
+            <translation>检查新建、迁移或恢复内容</translation>
+        </message>
+        <message>
+            <source>保留</source>
+            <translation>暂缓</translation>
+        </message>
+        <message>
+            <source>対象 %1
+ファイル %2 件、%3 バイト、メール %4 通、草稿 %5 通、添付 %6 件、ルール %7 件、除外 %8 件</source>
+            <translation>目标 %1
+%2 个文件、%3 字节、%4 封邮件、%5 封草稿、%6 个附件、%7 条规则、排除 %8 项</translation>
+        </message>
+        <message>
+            <source>同じ計画を再開しますか？</source>
+            <translation>继续此计划吗？</translation>
+        </message>
+        <message>
+            <source>この内容で実行しますか？</source>
+            <translation>按此内容执行吗？</translation>
+        </message>
+        <message>
+            <source>複製先のフォルダとの対応を確認してください。</source>
+            <translation>请确认副本中的文件夹对应关系。</translation>
+        </message>
+        <message>
+            <source>状態</source>
+            <translation>状态</translation>
+        </message>
+        <message>
+            <source>操作 ID</source>
+            <translation>操作 ID</translation>
+        </message>
+        <message>
+            <source>変更内容</source>
+            <translation>更改内容</translation>
+        </message>
+        <message>
+            <source>次の50件</source>
+            <translation>下50条</translation>
+        </message>
+        <message>
+            <source>結果を確認</source>
+            <translation>检查结果</translation>
+        </message>
+        <message>
+            <source>比較して解決</source>
+            <translation>比较并解决</translation>
+        </message>
+        <message>
+            <source>台帳を比較</source>
+            <translation>比较登记表</translation>
+        </message>
+        <message>
+            <source>退避</source>
+            <translation>备份</translation>
+        </message>
+        <message>
+            <source>新設・移行・復元</source>
+            <translation>新建、迁移或恢复</translation>
+        </message>
+        <message>
+            <source>結果不明</source>
+            <translation>结果未知</translation>
+        </message>
+        <message>
+            <source>準備中</source>
+            <translation>准备中</translation>
+        </message>
+        <message>
+            <source>先端</source>
+            <translation>最新版本</translation>
+        </message>
+        <message>
+            <source>履歴</source>
+            <translation>历史记录</translation>
+        </message>
+        <message>
+            <source>空き容量または世代数が上限に近づいています。全履歴を退避してください。</source>
+            <translation>空间或版本数量将达到限制。请备份完整历史记录。</translation>
+        </message>
+        <message>
+            <source>保存先の再確認が必要です。</source>
+            <translation>请重新确认存储位置。</translation>
+        </message>
+        <message>
+            <source>保存先を確認しました。</source>
+            <translation>存储位置已验证。</translation>
+        </message>
+        <message>
+            <source>未確定の操作を中止しますか？</source>
+            <translation>中止此待处理操作吗？</translation>
+        </message>
+        <message>
+            <source>この操作の結果を再照合して確定しますか？</source>
+            <translation>重新验证并确定结果吗？</translation>
+        </message>
+        <message>
+            <source>保存済み・使用中</source>
+            <translation>已保存，使用中</translation>
+        </message>
+        <message>
+            <source>保存済み・履歴</source>
+            <translation>已保存至历史记录</translation>
+        </message>
+        <message>
+            <source>未保存</source>
+            <translation>未保存</translation>
+        </message>
+        <message>
+            <source>選択した %1 の一組を使いますか？ 他の枝の変更は履歴にだけ残ります。</source>
+            <translation>使用 %1 的整套数据吗？其他分支的更改将仅保留在历史记录中。</translation>
+        </message>
+        <message>
+            <source>台帳の分岐はありません。</source>
+            <translation>登记表没有分支。</translation>
+        </message>
+        <message>
+            <source>%1　登録 %2 件</source>
+            <translation>%1　%2 条登记</translation>
+        </message>
+        <message>
+            <source>全ての登録を保って統合しますか？</source>
+            <translation>合并并保留所有登记吗？</translation>
+        </message>
+        <message>
+            <source>全ての世代を退避しますか？</source>
+            <translation>备份所有版本吗？</translation>
+        </message>
+        <message>
+            <source>退避しました。</source>
+            <translation>备份完成。</translation>
+        </message>
+        <message>
+            <source>作成しました。次回は --data-dir でこの保存先を指定してください。</source>
+            <translation>已创建。下次请使用 --data-dir 指定此位置。</translation>
         </message>
     </context>
 </TS>

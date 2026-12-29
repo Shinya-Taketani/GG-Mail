@@ -25,5 +25,15 @@ public:
     MailboxConfirmation confirmMailbox(const QString& token,int manifestRev) const;
     Mailbox registerMailbox(const MailboxConfirmation&) const;
     const fs::path& root() const;
+    const fs::path& config() const;
+    bool format2() const;
+    QString installationId() const;
+    QJsonObject compareCatalog() const;
+    void mergeCatalog(const QJsonObject& approved) const;
+    QJsonObject compareDevice(const QString& stream) const;
+    void resolveDevice(const QJsonObject& approved,const QString& chosen) const;
+    // The caller owns D2 and X2 for a write. Compare this evidence again
+    // immediately before publication to reject changes during confirmation.
+    QJsonObject validateWrite(const Mailbox&,bool sync=true) const;
 };
 }

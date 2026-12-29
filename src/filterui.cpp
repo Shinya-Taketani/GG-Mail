@@ -70,6 +70,50 @@ bool ask(QWidget* parent,QString text) {
 void failed(QWidget* p) {
     QMessageBox::warning(p,"GG-Mail",FilterUI::tr("処理できません。元のメール、設定、移動先、アクセス権を確認して再試行してください。"));
 }
+bool verifyApply(QWidget* parent,const Account& a,const QString& id,bool uncertain) {
+    using Status=generation::Result;
+    const auto notSaved=FilterUI::tr("変更は保存されていません。条件を確認して再試行してください。");
+    const auto unknown=FilterUI::tr("適用結果が不明です。コピーを再実行せず、結果を確認してください。");
+    QMessageBox warning(QMessageBox::Warning,"GG-Mail",uncertain?unknown:notSaved,QMessageBox::NoButton,parent);
+    warning.setObjectName("applyFailure");
+    warning.setTextFormat(Qt::PlainText);
+    warning.setTextInteractionFlags(Qt::TextSelectableByMouse|Qt::TextSelectableByKeyboard);
+    warning.setInformativeText(FilterUI::tr("操作 ID %1").arg(id));
+    auto hold=warning.addButton(FilterUI::tr("保留"),QMessageBox::RejectRole);
+    auto verify=warning.addButton(FilterUI::tr("結果を確認"),QMessageBox::ActionRole);
+    verify->setObjectName("verifyApply");
+    warning.setDefaultButton(hold);warning.setEscapeButton(hold);
+    warning.exec();
+    if(warning.clickedButton()!=verify)return false;
+    auto check=[&](bool complete=false,bool abort=false){
+        try {
+            return run(parent,FilterUI::tr("結果を確認"),[&](Job&){
+                return a.verifyOperation(id,complete,abort);
+            });
+        }catch(...){return Status::Conflict;}
+    };
+    auto status=check();
+    if(status==Status::Pending&&ask(parent,FilterUI::tr("準備中の操作を中止しますか？")))
+        status=check(false,true);
+    else if(status==Status::Uncertain)status=check(true);
+    QString text;
+    switch(status){
+        case Status::Current:text=FilterUI::tr("保存済みです。現在この版が使われています。");break;
+        case Status::Historical:text=FilterUI::tr("保存済みです。現在は別の版が使われています。");break;
+        case Status::NotSaved:text=notSaved;break;
+        default:text=FilterUI::tr("まだ結果を確定できません。保存先と履歴で確認してください。");break;
+    }
+    if(status==Status::NotSaved){
+        QMessageBox choice(QMessageBox::Information,"GG-Mail",text,QMessageBox::NoButton,parent);
+        auto close=choice.addButton(FilterUI::tr("保留"),QMessageBox::RejectRole);
+        auto repeat=choice.addButton(FilterUI::tr("もう一度試行"),QMessageBox::ActionRole);
+        repeat->setObjectName("repeatTrial");
+        choice.setDefaultButton(close);choice.setEscapeButton(close);choice.exec();
+        return choice.clickedButton()==repeat;
+    }
+    QMessageBox::information(parent,"GG-Mail",text);
+    return false;
+}
 QString destinations(const Plan& p) {
     QStringList result;
     for(auto& o:p.copies)result<<displayFolder(o["folder"].toString());
@@ -123,7 +167,7 @@ QString describe(const Obj& s) {
     if(s.contains("memo"))fields<<FilterUI::tr("メモ %1").arg(s["memo"].toString());
     return fields.join(" · ");
 }
-void showPreview(QWidget* parent,const Account& a,const Query& q,Obj book,bool allowApply,bool simulateAuto) {
+static void previewDialog(QWidget* parent,const Account& a,const Query& q,Obj book,bool allowApply,bool simulateAuto,bool& repeat) {
     if(book["rules"].toArray().isEmpty()){
         QMessageBox::information(parent,"GG-Mail",FilterUI::tr("先にルールを作成するか、秀丸メールから移行してください。"));return;
     }
@@ -168,10 +212,30 @@ void showPreview(QWidget* parent,const Account& a,const Query& q,Obj book,bool a
     layout->addWidget(buttons);
     if(d.exec()!=QDialog::Accepted||!allowApply||simulateAuto||!p.changed)return;
     if(!ask(parent,FilterUI::tr("%1 通のローカル状態を変更します。直前の取り消し履歴は置き換わります。続けますか？").arg(p.changed)))return;
-    auto result=run(parent,FilterUI::tr("変更を再確認して適用しています…"),[&](Job& job){return a.apply(p,job);});
+    Result result;
+    try{
+        result=run(parent,FilterUI::tr("変更を再確認して適用しています…"),[&](Job& job){return a.apply(p,job);});
+    }catch(const registry::Error& error){
+        repeat=verifyApply(parent,a,p.operationId,error.code==registry::Code::Uncertain);
+        return;
+    }catch(...){
+        repeat=verifyApply(parent,a,p.operationId,false);
+        return;
+    }
     QMessageBox::information(parent,"GG-Mail",FilterUI::tr("適用 %1 通　 未処理 %2 通").arg(result.committed).arg(p.changed-result.committed));
 }
+void showPreview(QWidget* parent,const Account& a,const Query& q,Obj book,bool allowApply,bool simulateAuto) {
+    // The query survives a failed write. Only an explicit request after
+    // verified non-publication can start a fresh trial with a new operation.
+    for(;;){
+        bool repeat=false;
+        previewDialog(parent,a,q,std::move(book),allowApply,simulateAuto,repeat);
+        if(!repeat)return;
+        book=a.book();
+    }
+}
 void editRules(QWidget* parent,const Account& a,const Query& q,Obj book,const mail::Message* seed,const QString& dest) {
+    auto approval=a.confirmChange();
     Editor e{pathString(a.account.filename()),a.folders().keys(),{},{}};
     e.trial=[&](QWidget* window,const Obj& candidate){
         try{
@@ -185,36 +249,72 @@ void editRules(QWidget* parent,const Account& a,const Query& q,Obj book,const ma
         }catch(...){failed(window);}
     };
     e.createFolder=[&](const QString& name){
-        try{a.createFolder(name);return true;}catch(...){return false;}
+        try{a.createFolder(name);approval=a.confirmChange();return true;}catch(...){return false;}
     };
     if(!manage(parent,e,book,seed,dest))return;
     if(pending(book)){book["autoIn"]=false;book["autoOut"]=false;}
     if((book["autoIn"].toBool()||book["autoOut"].toBool()) &&
         !ask(parent,FilterUI::tr("保存したルールを、選択した方向の新着・送信確定イベントに自動適用しますか？ 過去のメールには適用しません。")))return;
-    a.save(book);
+    a.save(book,{},approval);
 }
 void undo(QWidget* parent,const Account& a) {
-    if(!a.state().contains("undo")){
+    const auto confirmed=a.confirmUndo();
+    if(!confirmed.available()){
         QMessageBox::information(parent,"GG-Mail",FilterUI::tr("取り消せる振り分けはありません。"));return;
     }
-    if(ask(parent,FilterUI::tr("このアカウントで最後に行った振り分けを取り消しますか？"))) a.undo();
+    if(!ask(parent,FilterUI::tr("このアカウントで最後に行った振り分けを取り消しますか？")))return;
+    try{a.undo(confirmed);}
+    catch(const registry::Error& error){
+        if(error.code!=registry::Code::Conflict&&error.code!=registry::Code::Reconfirm)throw;
+        QMessageBox::warning(parent,"GG-Mail",FilterUI::tr("振り分け履歴が変わりました。最新の内容を確認してから取り消してください。"));
+    }
 }
 void restore(QWidget* parent,const Account& a){
-    const auto history=a.history();QStringList choices;
-    auto current=a.book();
+    const auto approval=a.confirmChange();
+    const auto history=run(parent,FilterUI::tr("過去の設定を復元"),[&](Job& job){
+        auto list=a.ruleVersions();
+        if(job.cancel)list.clear();
+        return list;
+    });
+    if(history.isEmpty())return;
     if(history.size()<2){
         QMessageBox::information(parent,"GG-Mail",FilterUI::tr("復元できる過去の設定はありません。"));return;
     }
-    for(auto& id:history.sliced(1)){
-        const auto b=a.book(id);
-        choices<<FilterUI::tr("%1　%2 件　%3").arg(b["time"].toString()).arg(b["rules"].toArray().size()).arg(id.left(8));
+    constexpr qsizetype page=50;
+    qsizetype first=1;
+    while(first<history.size()){
+        const auto last=std::min(first+page,history.size());
+        QStringList choices;
+        for(auto i=first;i<last;++i){
+            const auto& entry=history.at(i);
+            choices<<FilterUI::tr("%1　%2 件　%3").arg(entry.time).arg(entry.count).arg(entry.id);
+        }
+        const auto previous=FilterUI::tr("前の50件"),next=FilterUI::tr("次の50件");
+        if(first>1)choices<<previous;
+        if(last<history.size())choices<<next;
+        bool ok=false;
+        auto selected=QInputDialog::getItem(parent,FilterUI::tr("過去の設定を復元"),
+            FilterUI::tr("保存日時（UTC）・ルール数・版"),choices,0,false,&ok);
+        if(!ok)return;
+        if(selected==previous){first-=page;continue;}
+        if(selected==next){first+=page;continue;}
+        const auto id=history.at(first+choices.indexOf(selected)).id;
+        const auto old=a.book(id);
+        const auto targets=old["bindings"].toObject().keys();
+        QStringList lines;
+        if(!targets.isEmpty()){
+            const auto folders=a.folders();
+            lines<<FilterUI::tr("現在の移動先とコピー先を確認してください。");
+            for(const auto& target:targets){
+                registry::require(folders.contains(target),registry::Code::Reconfirm);
+                lines<<displayFolder(target)+"  "+folders[target].toString();
+            }
+        }
+        lines<<FilterUI::tr("自動実行をオフにして復元します。適用済みのメールは移動しません。続けますか？");
+        if(ask(parent,lines.join('\n')))
+            a.save(Obj{{"version",history.first().id}},id,approval);
+        return;
     }
-    bool ok=false;
-    auto selected=QInputDialog::getItem(parent,FilterUI::tr("過去の設定を復元"),FilterUI::tr("保存日時（UTC）・ルール数・版"),choices,0,false,&ok);
-    if(!ok||!ask(parent,FilterUI::tr("自動実行をオフにして復元します。適用済みのメールは移動しません。続けますか？")))return;
-    auto b=a.book(history.at(choices.indexOf(selected)+1));
-    b["version"]=current["version"];b["autoIn"]=false;b["autoOut"]=false;
-    a.save(b);
 }
 namespace {
 QString summaryOf(const Obj& r) {
@@ -328,12 +428,14 @@ void reviewImport(QWidget* parent,const Account& a,const Query& q,Migration& m) 
         try{showPreview(&d,a,q,m.candidate(),false);}catch(...){failed(&d);}
     });
     QObject::connect(buttons,&QDialogButtonBox::rejected,&d,&QDialog::reject);
+    std::shared_ptr<const Approval> approval;
     QObject::connect(save,&QPushButton::clicked,&d,[&]{
+        try{approval=a.confirmChange();}catch(...){failed(&d);return;}
         if(ask(&d,FilterUI::tr("%1 に設定を保存しますか？ 保留中のルールは実行されません。").arg(pathString(a.account.filename()))))d.accept();
     });
     if(!d.exec())return;
     auto settings=m.candidate();
-    a.save(settings);
+    a.save(settings,{},approval);
     QMessageBox::information(parent,"GG-Mail",FilterUI::tr("保存しました。必要に応じて「ルール管理」で自動実行を有効にしてください。"));
 }
 }
@@ -359,7 +461,7 @@ void migrate(QWidget* parent,const Account& active,const Query& q,QString path) 
         if(!box.writable||box.needsReview)continue;
         const auto name=pathString(box.account.filename());
         if(accounts.contains(name))continue;
-        try{auto candidate=Account::forListing(box,active.locator);targets.push_back(candidate.reference());}
+        try{targets.push_back(Account::listEntry(box,active.locator).first);}
         catch(const registry::Error& e){
             if(e.code==registry::Code::Permission||e.code==registry::Code::Reconfirm)continue;
             throw;

@@ -1,3 +1,4 @@
+#include "legacy_fixture.hpp"
 #include "../src/store.hpp"
 #include <iostream>
 

@@ -113,6 +113,7 @@ class ImportTests(unittest.TestCase):
         for entries in [[(key, b"x" * (importer.MAX_RULE_BYTES+1))],
                         [(key, b"x"), (key.upper(), b"y")],
                         [("MailData/.ggmail/filter.txt", b"reserved")],
+                        [("MailData/.GGMAIL-V2.JSON", b"reserved")],
                         [(INBOX+".GGMAIL/config", b"reserved")]]:
             self.archive((MESSAGE, CONTENTS), *entries)
             self.invoke("--with-rules", "--apply", ok=False)

@@ -34,11 +34,22 @@ public:
     void write(const std::string&, const QJsonObject&, const std::optional<QByteArray>& expected,
                const Checkpoint& checkpoint={}) const;
 };
+class ReadLock {
+    int fd_=-1;
+    fs::path path_;
+public:
+    explicit ReadLock(const Directory&);
+    void check() const;
+    ReadLock(const ReadLock&)=delete;
+    ~ReadLock();
+};
 class WriteLock {
+    fs::path path_;
     int fd_=-1;
 public:
     explicit WriteLock(const Directory&);
     WriteLock(const WriteLock&)=delete;
+    void check() const;
     ~WriteLock();
 };
 }

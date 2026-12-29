@@ -1,4 +1,6 @@
 #include "registry_io.hpp"
+#include "generation_store.hpp"
+#include <map>
 #include "draft.hpp"
 #include "native.hpp"
 #include <QJsonArray>
@@ -21,7 +23,13 @@ QString newId() {
 }
 
 QJsonObject strictObject(const QByteArray& bytes) {
-    require(!bytes.isEmpty() && bytes.size()<=4*1024*1024);
+    return generation::parse(bytes,4*1024*1024);
+}
+}
+namespace gg::generation {
+using namespace registry;
+Object parse(const QByteArray& bytes,qsizetype limit) {
+    require(!bytes.isEmpty() && bytes.size()<=limit && !bytes.startsWith("\xef\xbb\xbf"));
     try { mail::draft_detail::checkUtf8({bytes.constData(),std::size_t(bytes.size())},false); }
     catch(...) { throw Error(Code::Invalid); }
     // Validate decoded keys before constructing the document's JSON objects.
@@ -97,7 +105,7 @@ Directory::Directory(const fs::path& path,bool create,bool privateLeaf):path_(pa
     struct stat anchor{};require(!::fstat(current.value,&anchor));const auto rootOwner=anchor.st_uid;
     fs::path privateStart,walked="/";
     if(privateLeaf)for(const auto& part:path.relative_path()){
-        walked/=part;if(part==".ggmail"||part=="gg-mail")privateStart=walked;
+        walked/=part;if(part==".ggmail"||part=="gg-mail"||part=="gg-mail-v2")privateStart=walked;
     }
     walked="/";
     bool privateTree=false;
@@ -162,56 +170,42 @@ std::optional<QByteArray> Directory::read(const std::string& name) const {
     return out;
 }
 void Directory::write(const std::string& name,const QJsonObject& object,const std::optional<QByteArray>& expected,const Checkpoint& hook) const {
-    component(name);check();require(read(name)==expected,Code::Conflict);
-    std::optional<struct stat> original;
-    if(expected){struct stat status{};require(!::fstatat(fd_,name.c_str(),&status,AT_SYMLINK_NOFOLLOW),Code::Conflict);original=status;}
-    const auto bytes=QJsonDocument(object).toJson(QJsonDocument::Compact)+'\n';require(bytes.size()<=4*1024*1024);
-    const auto view=std::string_view(bytes.constData(),std::size_t(bytes.size()));
-    Fd file(checkedDescriptor(mail::draft_detail::anonymousFile(fd_)));bool renamed=false;
-    auto point=[&](const char* stage){if(hook)hook(stage);};
-    auto confirmed=[&]{require(mail::draft_detail::sameFileAt(fd_,name,file.value)&&mail::draft_detail::equalFileBytes(file.value,view),Code::Uncertain);};
-    auto publication=[&](int result,Code failure){if(result){if(errno==EIO){renamed=true;throw Error(Code::Uncertain);}throw Error(failure);}};
-    try {
-        require(!::fchmod(file.value,0600),Code::Permission);point("before-write");
-        qsizetype offset=0;while(offset<bytes.size()){auto n=::write(file.value,bytes.constData()+offset,bytes.size()-offset);if(n<0&&errno==EINTR)continue;require(n>0,Code::Io);offset+=n;}
-        point("before-file-sync");require(!::fsync(file.value),Code::Io);point("before-rename");check();require(read(name)==expected,Code::Conflict);
-        if(original){struct stat current{};require(!::fstatat(fd_,name.c_str(),&current,AT_SYMLINK_NOFOLLOW)&&
-            current.st_dev==original->st_dev&&current.st_ino==original->st_ino&&current.st_size==original->st_size&&
-            current.st_mtim.tv_sec==original->st_mtim.tv_sec&&current.st_mtim.tv_nsec==original->st_mtim.tv_nsec&&
-            current.st_ctim.tv_sec==original->st_ctim.tv_sec&&current.st_ctim.tv_nsec==original->st_ctim.tv_nsec,Code::Conflict);}
-        struct stat staged{};require(!::fstat(file.value,&staged)&&staged.st_nlink==0&&mail::draft_detail::equalFileBytes(file.value,view),Code::Conflict);
-        if(expected){
-            // Linux has no FD-to-existing-name compare-and-swap. Expose the
-            // source only after all injectable validation/CAS checkpoints. The
-            // write lock coordinates participating processes; an uncooperative
-            // same-UID process can still race this small link/rename interval.
-            const auto temporary="."+newId().toStdString()+".tmp";
-            require(!mail::draft_detail::linkFileAt(file.value,fd_,temporary),Code::Conflict);
-            require(mail::draft_detail::sameFileAt(fd_,temporary,file.value)&&mail::draft_detail::equalFileBytes(file.value,view),Code::Conflict);
-            // A last destination check also catches changes during link. It
-            // cannot close the following check-to-rename interval against a
-            // same-UID writer that ignores the shared lock.
-            require(read(name)==expected,Code::Conflict);
-            struct stat destination{};require(!::fstatat(fd_,name.c_str(),&destination,AT_SYMLINK_NOFOLLOW)&&
-                destination.st_dev==original->st_dev&&destination.st_ino==original->st_ino&&destination.st_size==original->st_size&&
-                destination.st_mtim.tv_sec==original->st_mtim.tv_sec&&destination.st_mtim.tv_nsec==original->st_mtim.tv_nsec&&
-                destination.st_ctim.tv_sec==original->st_ctim.tv_sec&&destination.st_ctim.tv_nsec==original->st_ctim.tv_nsec,Code::Conflict);
-            publication(::renameat(fd_,temporary.c_str(),fd_,name.c_str()),Code::Io);
-        }else publication(mail::draft_detail::linkFileAt(file.value,fd_,name),Code::Conflict);
-        renamed=true;point("after-rename");confirmed();point("before-dir-sync");check();confirmed();
-        require(!::fsync(fd_),Code::Uncertain);point("after-dir-sync");check();confirmed();
-    }catch(...){
-        // Never unlink or restore a name whose current ownership is uncertain.
-        // An anonymous uncommitted inode disappears when its descriptor closes.
-        // A failed existing-file publication can leave a hidden source link for
-        // manual review; deleting it by name would race the competing actor.
-        if(renamed)throw Error(Code::Uncertain);throw;
-    }
+    component(name);check();require(!expected,Code::Conflict);
+    generation::appendNew(path_/name,object,newId(),hook);
+    check();
 }
-WriteLock::WriteLock(const Directory& dir){
-    dir.check();fd_=checkedDescriptor(::openat(dir.fd(),"write.lock",O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600));
-    try{require(fd_>=0,Code::Permission);fileMode(fd_);require(!::fsync(dir.fd()),Code::Permission);require(!::flock(fd_,LOCK_EX|LOCK_NB),Code::Busy);}
-    catch(...){if(fd_>=0)::close(fd_);fd_=-1;throw;}
+
+namespace {
+thread_local std::map<fs::path,int> writers;
+void checkLock(const fs::path& path,int fd){
+    Directory dir(path,false,true);
+    fileMode(fd);
+    require(mail::draft_detail::sameFileAt(dir.fd(),"write.lock",fd),Code::Reconfirm);
 }
-WriteLock::~WriteLock(){if(fd_>=0)::close(fd_);}
+}
+WriteLock::WriteLock(const Directory& dir):path_(dir.path()){
+    dir.check();
+    fd_=checkedDescriptor(::openat(dir.fd(),"write.lock",O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK,0600));
+    try{
+        check();
+        require(!::flock(fd_,LOCK_EX|LOCK_NB),Code::Busy);
+        require(!::fsync(dir.fd()),Code::Io);
+        check();
+        writers.emplace(path_,fd_);
+    }catch(...){::close(fd_);throw;}
+}
+void WriteLock::check() const {checkLock(path_,fd_);}
+WriteLock::~WriteLock(){writers.erase(path_);::close(fd_);}
+ReadLock::ReadLock(const Directory& dir):path_(dir.path()){
+    dir.check();
+    if(writers.contains(path_)){check();return;}
+    fd_=checkedDescriptor(::openat(dir.fd(),"write.lock",O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC));
+    try{
+        check();
+        require(!::flock(fd_,LOCK_SH|LOCK_NB),Code::Busy);
+        check();
+    }catch(...){::close(fd_);throw;}
+}
+void ReadLock::check() const {checkLock(path_,fd_<0?writers.at(path_):fd_);}
+ReadLock::~ReadLock(){if(fd_>=0)::close(fd_);}
 }

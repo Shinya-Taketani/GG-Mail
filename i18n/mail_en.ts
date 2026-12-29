@@ -351,6 +351,58 @@
             <source>移行できる設定が見つからないか、検査が取り消されました。</source>
             <translation>No eligible rules found or the scan was cancelled.</translation>
         </message>
+        <message>
+            <source>振り分け履歴が変わりました。最新の内容を確認してから取り消してください。</source>
+            <translation>Filter history has changed. Review the latest changes before undoing.</translation>
+        </message>
+        <message>
+            <source>適用結果が不明です。コピーを再実行せず、結果を確認してください。</source>
+            <translation>The result is unknown. Check the result before making another copy.</translation>
+        </message>
+        <message>
+            <source>変更は保存されていません。条件を確認して再試行してください。</source>
+            <translation>Changes were not saved. Review the conditions and try again.</translation>
+        </message>
+        <message>
+            <source>操作 ID %1</source>
+            <translation>Operation ID %1</translation>
+        </message>
+        <message>
+            <source>結果を確認</source>
+            <translation>Check result</translation>
+        </message>
+        <message>
+            <source>準備中の操作を中止しますか？</source>
+            <translation>Cancel the pending operation?</translation>
+        </message>
+        <message>
+            <source>保存済みです。現在この版が使われています。</source>
+            <translation>Saved. This version is in use.</translation>
+        </message>
+        <message>
+            <source>保存済みです。現在は別の版が使われています。</source>
+            <translation>Saved. Another version is now in use.</translation>
+        </message>
+        <message>
+            <source>まだ結果を確定できません。保存先と履歴で確認してください。</source>
+            <translation>The result is still unknown. Check Storage and history.</translation>
+        </message>
+        <message>
+            <source>前の50件</source>
+            <translation>Previous 50</translation>
+        </message>
+        <message>
+            <source>次の50件</source>
+            <translation>Next 50</translation>
+        </message>
+        <message>
+            <source>もう一度試行</source>
+            <translation>Try again</translation>
+        </message>
+        <message>
+            <source>現在の移動先とコピー先を確認してください。</source>
+            <translation>Check the current move and copy destinations.</translation>
+        </message>
     </context>
     <context>
         <name>Filters</name>
@@ -1132,6 +1184,191 @@
         <message>
             <source>保存結果を確認する情報が不足しています。入力内容を読み取り専用で保持しています。重複を防ぐため保存と保存先変更を停止しています。取消で閉じることができます。</source>
             <translation>There is insufficient information to verify the save result. Your input is retained as read-only. Saving and changing the destination are blocked to prevent duplicates. You can close with Cancel.</translation>
+        </message>
+        <message>
+            <source>設定</source>
+            <translation>Settings</translation>
+        </message>
+        <message>
+            <source>保存先と履歴</source>
+            <translation>Storage and history</translation>
+        </message>
+        <message>
+            <source>旧形式は読み取り専用です。設定から別の保存先へ移行してください。</source>
+            <translation>The old format is read-only. Use Settings to migrate to a separate location.</translation>
+        </message>
+        <message>
+            <source>保存結果が不明です。保存先と履歴で結果を確認してください。</source>
+            <translation>The save result is unknown. Check Storage and history.</translation>
+        </message>
+    </context>
+    <context>
+        <name>Storage</name>
+        <message>
+            <source>保存先と履歴</source>
+            <translation>Storage and history</translation>
+        </message>
+        <message>
+            <source>照合できません。保存先を保全し、実体、アクセス権、空き容量と履歴を確認してください。</source>
+            <translation>Verification failed. Preserve the data and check the storage location, permissions, space and history.</translation>
+        </message>
+        <message>
+            <source>照合中</source>
+            <translation>Checking storage</translation>
+        </message>
+        <message>
+            <source>保存先の検査が終わるまでお待ちください。</source>
+            <translation>Please wait while the storage location is checked.</translation>
+        </message>
+        <message>
+            <source>旧版を終了してください。移行元は変更されません。新しい保存先での変更は旧版に戻せません。</source>
+            <translation>Close the old application. The source is preserved. Changes at the new location cannot be transferred back to the old version.</translation>
+        </message>
+        <message>
+            <source>移行元または退避先（新設時は空欄）</source>
+            <translation>Source or backup (leave blank for a new profile)</translation>
+        </message>
+        <message>
+            <source>別の空の保存先</source>
+            <translation>Separate empty location</translation>
+        </message>
+        <message>
+            <source>新設・移行・復元の内容を確認</source>
+            <translation>Review creation, migration or restore</translation>
+        </message>
+        <message>
+            <source>保留</source>
+            <translation>Defer</translation>
+        </message>
+        <message>
+            <source>対象 %1
+ファイル %2 件、%3 バイト、メール %4 通、草稿 %5 通、添付 %6 件、ルール %7 件、除外 %8 件</source>
+            <translation>Target %1
+%2 files, %3 bytes, %4 messages, %5 drafts, %6 attachments, %7 rules, %8 excluded</translation>
+        </message>
+        <message>
+            <source>同じ計画を再開しますか？</source>
+            <translation>Resume this plan?</translation>
+        </message>
+        <message>
+            <source>この内容で実行しますか？</source>
+            <translation>Proceed with these details?</translation>
+        </message>
+        <message>
+            <source>複製先のフォルダとの対応を確認してください。</source>
+            <translation>Confirm the matching folders in the copy.</translation>
+        </message>
+        <message>
+            <source>状態</source>
+            <translation>Status</translation>
+        </message>
+        <message>
+            <source>操作 ID</source>
+            <translation>Operation ID</translation>
+        </message>
+        <message>
+            <source>変更内容</source>
+            <translation>Changes</translation>
+        </message>
+        <message>
+            <source>次の50件</source>
+            <translation>Next 50</translation>
+        </message>
+        <message>
+            <source>結果を確認</source>
+            <translation>Check result</translation>
+        </message>
+        <message>
+            <source>比較して解決</source>
+            <translation>Compare and resolve</translation>
+        </message>
+        <message>
+            <source>台帳を比較</source>
+            <translation>Compare registries</translation>
+        </message>
+        <message>
+            <source>退避</source>
+            <translation>Back up</translation>
+        </message>
+        <message>
+            <source>新設・移行・復元</source>
+            <translation>Create, migrate or restore</translation>
+        </message>
+        <message>
+            <source>結果不明</source>
+            <translation>Unknown result</translation>
+        </message>
+        <message>
+            <source>準備中</source>
+            <translation>Pending</translation>
+        </message>
+        <message>
+            <source>先端</source>
+            <translation>Head</translation>
+        </message>
+        <message>
+            <source>履歴</source>
+            <translation>History</translation>
+        </message>
+        <message>
+            <source>空き容量または世代数が上限に近づいています。全履歴を退避してください。</source>
+            <translation>Space or version limits are near. Back up the full history.</translation>
+        </message>
+        <message>
+            <source>保存先の再確認が必要です。</source>
+            <translation>Confirm the storage location again.</translation>
+        </message>
+        <message>
+            <source>保存先を確認しました。</source>
+            <translation>Storage verified.</translation>
+        </message>
+        <message>
+            <source>未確定の操作を中止しますか？</source>
+            <translation>Abort this pending operation?</translation>
+        </message>
+        <message>
+            <source>この操作の結果を再照合して確定しますか？</source>
+            <translation>Verify and finalize this result?</translation>
+        </message>
+        <message>
+            <source>保存済み・使用中</source>
+            <translation>Saved and active</translation>
+        </message>
+        <message>
+            <source>保存済み・履歴</source>
+            <translation>Saved in history</translation>
+        </message>
+        <message>
+            <source>未保存</source>
+            <translation>Not saved</translation>
+        </message>
+        <message>
+            <source>選択した %1 の一組を使いますか？ 他の枝の変更は履歴にだけ残ります。</source>
+            <translation>Use the complete set from %1? Changes on other branches will remain in history only.</translation>
+        </message>
+        <message>
+            <source>台帳の分岐はありません。</source>
+            <translation>The registry has no branches.</translation>
+        </message>
+        <message>
+            <source>%1　登録 %2 件</source>
+            <translation>%1　%2 registrations</translation>
+        </message>
+        <message>
+            <source>全ての登録を保って統合しますか？</source>
+            <translation>Merge while keeping all registrations?</translation>
+        </message>
+        <message>
+            <source>全ての世代を退避しますか？</source>
+            <translation>Back up all versions?</translation>
+        </message>
+        <message>
+            <source>退避しました。</source>
+            <translation>Backup completed.</translation>
+        </message>
+        <message>
+            <source>作成しました。次回は --data-dir でこの保存先を指定してください。</source>
+            <translation>Created. Use --data-dir with this location next time.</translation>
         </message>
     </context>
 </TS>

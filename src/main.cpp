@@ -1,4 +1,9 @@
 #include "filterui.hpp"
+#include "generation_migration.hpp"
+#include "generation_ui.hpp"
+#ifdef GG_GENERATION_UI_TEST
+#include "legacy_fixture.hpp"
+#endif
 #include <QMouseEvent>
 #include <QKeyEvent>
 #include <QInputMethodEvent>
@@ -27,6 +32,8 @@
 #include <QLocale>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QPersistentModelIndex>
+#include <QPointer>
 #include <QSignalBlocker>
 #include <QTemporaryDir>
 #include <QTranslator>
@@ -111,6 +118,28 @@ class Window final : public QMainWindow {
     QPoint dragStart;
     bool dragging=false;
     QList<gg::Row> records;
+    void invalidSelection(bool resource=false) {
+        selectionState=SelectionState::AwaitSelection;
+        load(nullptr);
+        reload();
+        filters->aboutToShow();
+        ui.statusbar->showMessage(resource?
+            tr("利用できるファイル数が不足しています。他の処理を閉じて再試行してください。"):
+            tr("選択していた保存先が変更されました。一覧で保存先を選び直してください。"));
+    }
+    bool canStart(const std::shared_ptr<gg::Account>& target) {
+        try {
+            if(target&&target->writable()&&selectedReference&&target->reference()==*selectedReference)return true;
+            if(!locator->format2()&&mail::managed(root)){
+                ui.statusbar->showMessage(tr("旧形式は読み取り専用です。設定から別の保存先へ移行してください。"));
+                return false;
+            }
+        }catch(const gg::registry::Error& e){
+            if(e.code==gg::registry::Code::Resource){invalidSelection(true);return false;}
+        }
+        invalidSelection();
+        return false;
+    }
     void filterAction(Operation op,const QString& dest={}) {
         if(folder<0||selectionState!=SelectionState::Selected)return;
         const auto selected=selectedAccount;
@@ -133,8 +162,7 @@ class Window final : public QMainWindow {
             if(!selected)return;
             auto& account=*selected;
             gg::Query query{display(f.path.lexically_relative(f.account))};
-            const bool writable=account.writable();
-            if(!writable && op!=Operation::Preview) return;
+            if(op!=Operation::Preview&&!canStart(selected))return;
             if(op==Operation::Import||op==Operation::ImportFolder){
                 QString file=op==Operation::Import?
                     QFileDialog::getOpenFileName(this,tr("秀丸メールから移行"),{},tr("設定または ZIP (*.txt *.TXT *.zip *.ZIP)")):
@@ -165,6 +193,11 @@ class Window final : public QMainWindow {
             reload();
         } catch(const gg::registry::Error& error) {
             syncOwned();
+            if(error.code==gg::registry::Code::Uncertain){
+                invalidSelection();
+                QMessageBox::warning(this,"GG-Mail",tr("保存結果が不明です。保存先と履歴で結果を確認してください。"));
+                return;
+            }
             QMessageBox::warning(this,"GG-Mail",syncResource||error.code==gg::registry::Code::Resource?
                 tr("利用できるファイル数が不足しています。他の処理を閉じて再試行してください。"):
                 tr("処理できません。入力ファイル、設定、フォルダの変更やアクセス権を確認し、再読み込みしてください。"));
@@ -404,9 +437,8 @@ class Window final : public QMainWindow {
             try {
                 // Keep only values for unselected rows. Temporary enumeration
                 // handles close before the next candidate is opened.
-                auto account=gg::Account::forListing(box,locator);
-                const auto names=account.folders().keys();
-                selections.emplace(a,account.reference());
+                auto [reference,names]=gg::Account::listEntry(box,locator);
+                selections.emplace(a,std::move(reference));
                 for(const auto& top:mail::topNames)
                     for(const auto& name:names)
                         if(name==text(top)||name.startsWith(text(top)+"/"))
@@ -462,7 +494,7 @@ class Window final : public QMainWindow {
         auto selected=selectedAccount;
         if(!selected||selectionState!=SelectionState::Selected)return;
         gg::AccountReference editingTarget;
-        try {if(!selected->writable())return;editingTarget=selected->reference();}
+        try {if(!canStart(selected))return;editingTarget=selected->reference();}
         catch(const gg::registry::Error& error) {
             QMessageBox::warning(this,tr("保存できません"),error.code==gg::registry::Code::Resource?
                 tr("利用できるファイル数が不足しています。他の処理を閉じて再試行してください。"):
@@ -646,7 +678,7 @@ public:
         : root(data),locator(std::move(storage)),now(std::move(clock)),demo(sample) {
         ui.setupUi(this);
         setWindowTitle(QString("GG-Mail") + (demo ? "  /  " + tr("デモ・終了時に破棄") :
-                       mail::managed(root) ? QString() : "  /  " + tr("読み取り専用")));
+                       locator->format2() ? QString() : "  /  " + tr("読み取り専用")));
         fileMenu = menuBar()->addMenu(tr("ファイル"));
         compose = fileMenu->addAction(tr("新規草稿"));
         compose->setShortcut(QKeySequence::New);
@@ -663,6 +695,13 @@ public:
         find->setShortcut(QKeySequence::Find);
         connect(find, &QAction::triggered, this, [this] { ui.search->setFocus(); });
         setupFilters();
+        auto* settings=menuBar()->addMenu(tr("設定"));
+        auto* history=settings->addAction(tr("保存先と履歴"));
+        history->setObjectName("storageHistory");
+        connect(history,&QAction::triggered,this,[this]{
+            gg::storageHistory(this,locator,selectedAccount);
+            reload();
+        });
         auto *about = menuBar()->addMenu(tr("ヘルプ"))->addAction(tr("このアプリについて"));
         connect(about, &QAction::triggered, this, [this]{
             QMessageBox::information(this, QApplication::applicationName() + QLatin1Char(' ') + QApplication::applicationVersion(),
@@ -696,26 +735,35 @@ public:
             sampleArrival(false,false);
         }
         refresh(sample ? root / "Local" / "草稿" : fs::path{});
+        if(!sample&&mail::managed(root))
+            ui.statusbar->showMessage(tr("旧形式は読み取り専用です。設定から別の保存先へ移行してください。"));
     }
     bool selectByInput(const fs::path& path,bool keyboard=false) {
-        QTreeWidgetItem* target=nullptr;
-        QTreeWidgetItemIterator walk(ui.folders);
-        for(;*walk;++walk)if((*walk)->data(0,Qt::UserRole).isValid()&&
-            directories.at((*walk)->data(0,Qt::UserRole).toInt()).path==path){target=*walk;break;}
-        if(!target)return false;
-        ui.folders->scrollToItem(target);ui.folders->setFocus();
+        QPersistentModelIndex target;
+        for(QTreeWidgetItemIterator walk(ui.folders);*walk;++walk){
+            const auto data=(*walk)->data(0,Qt::UserRole);
+            if(!data.isValid())continue;
+            bool valid=false;
+            const int index=data.toInt(&valid);
+            if(!valid||index<0||std::size_t(index)>=directories.size())return false;
+            if(directories.at(index).path==path){target=ui.folders->indexFromItem(*walk);break;}
+        }
+        if(!target.isValid())return false;
+        ui.folders->scrollToItem(ui.folders->itemFromIndex(target));ui.folders->setFocus();
+        if(!target.isValid())return false;
         if(keyboard){
             auto key=[&](int code){QKeyEvent press(QEvent::KeyPress,code,Qt::NoModifier);QApplication::sendEvent(ui.folders,&press);};
             key(Qt::Key_Home);
-            for(std::size_t n=0;ui.folders->currentItem()!=target&&n<directories.size()+selections.size()+1;++n)key(Qt::Key_Down);
+            for(std::size_t n=0;target.isValid()&&!(target==ui.folders->currentIndex())&&n<directories.size()+selections.size()+1;++n)key(Qt::Key_Down);
         }else{
-            const QPoint pos=ui.folders->visualItemRect(target).center();
+            const QPoint pos=ui.folders->visualItemRect(ui.folders->itemFromIndex(target)).center();
             QMouseEvent press(QEvent::MouseButtonPress,QPointF(pos),QPointF(ui.folders->viewport()->mapToGlobal(pos)),Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
             QMouseEvent release(QEvent::MouseButtonRelease,QPointF(pos),QPointF(ui.folders->viewport()->mapToGlobal(pos)),Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
             QApplication::sendEvent(ui.folders->viewport(),&press);QApplication::sendEvent(ui.folders->viewport(),&release);
         }
         QApplication::processEvents();
-        return ui.folders->currentItem()==target&&folder>=0&&directories.at(folder).path==path;
+        return target.isValid()&&target==ui.folders->currentIndex()&&folder>=0&&selectedAccount&&
+            std::size_t(folder)<directories.size()&&directories.at(folder).path==path;
     }
     void pressReload(bool key) {
         if(key){
@@ -736,6 +784,47 @@ public:
         compose->trigger();
         for(auto* action:filters->actions())if(!action->isSeparator())action->trigger();
         return !QApplication::activeModalWidget();
+    }
+    bool automaticSelectionBlocked() {
+        // Acquire both items after the final reload. A null child would make
+        // setCurrentItem(nullptr) a no-op and skip the signal under test.
+        auto* parent=ui.folders->topLevelItem(0);
+        if(!parent||ui.folders->currentItem())return false;
+        auto* child=parent->child(0);
+        if(!child||!child->data(0,Qt::UserRole).isValid())return false;
+        ui.folders->setCurrentItem(child);
+        return blockedActions();
+    }
+
+    bool g8(const QString& lang){
+        for(int kind=0;kind<3;kind++)for(bool draft:{false,true}){
+            auto data=root.parent_path()/("g8-"+std::to_string(kind)+std::to_string(draft))/"mail";
+            mail::makeFolder(data.parent_path());gg::migration2::create(data,data.parent_path()/"config/gg-mail-v2");
+            auto l=std::make_shared<gg::registry::StorageLocator>(data,data.parent_path()/"config/gg-mail-v2");
+            gg::Account a(data/"Local",l);a.save(a.book());
+            Window w(data,true,l,now);w.show();QApplication::processEvents();
+            if(!w.selectByInput(data/"Local/受信")||w.ui.messages->rowCount()!=1||!w.compose->isEnabled())return false;
+            auto path=kind==0?a.base:kind==1?data/"Local/草稿":data/"Local";
+            fs::rename(path,data.parent_path()/"retained");mail::makeFolder(path);
+            const auto status=w.ui.statusbar->currentMessage();
+            int dialogs=0;QTimer t;connect(&t,&QTimer::timeout,&w,[&]{
+                if(auto* q=qobject_cast<QDialog*>(QApplication::activeModalWidget())){dialogs++;q->reject();}
+            });t.start(0);
+            auto* manage=w.findChild<QAction*>("manageRules");
+            if(!manage)return false;
+            if(draft)w.ui.compose->click();else manage->trigger();
+            t.stop();
+            if(status==w.ui.statusbar->currentMessage()||!w.blockedActions()||!fs::is_empty(path))return false;
+            w.activateWindow();QApplication::processEvents();w.pressReload(false);w.pressReload(true);
+            if(!w.blockedActions()||!fs::is_empty(path))return false;
+            fs::rename(path,data.parent_path()/"foreign");fs::rename(data.parent_path()/"retained",path);
+            w.pressReload(true);
+            if(!w.blockedActions()||!w.automaticSelectionBlocked())return false;
+            std::cout<<"G8 lang="<<lang.toStdString()<<" target="<<kind<<" draft="<<draft<<" dialogs="<<dialogs<<" notified="<<(status!=w.ui.statusbar->currentMessage())<<" compose="<<w.compose->isEnabled()<<" inbox="<<w.ui.messages->rowCount()<<" foreignEmpty="<<fs::is_empty(data.parent_path()/"foreign")<<std::endl;
+            if(!w.selectByInput(data/"Local/受信",draft)||!w.compose->isEnabled()||w.batch.errors||
+               w.ui.messages->rowCount()!=1||!fs::is_empty(data.parent_path()/"foreign"))return false;
+        }
+        return true;
     }
     bool check(const QString& code) {
         const QString menu = code == "zh" ? "文件" : code == "en" ? "File" : "ファイル";
@@ -805,15 +894,29 @@ public:
                 QTimer::singleShot(0,d,[]{if(auto* warning=qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))warning->accept();});
                 save->click();
                 if(!retained(d)||save->isEnabled()||!reconfirm->isEnabled()){d->reject();return;}
-                QTimer::singleShot(0,d,[]{if(auto* question=qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))question->button(QMessageBox::Yes)->click();});
+                QTimer::singleShot(0,d,[]{if(auto* question=qobject_cast<QMessageBox*>(QApplication::activeModalWidget())){if(auto* yes=question->button(QMessageBox::Yes))yes->click();else question->accept();}});
                 reconfirm->click();
-                ok=retained(d)&&save->isEnabled()&&mail::children(held/"草稿",false).size()==1&&mail::children(root/"Local/草稿",false).empty();
+                if(!retained(d)||save->isEnabled()||!mail::children(root/"Local/草稿",false).empty()){d->reject();return;}
+                fs::rename(root/"Local",root.parent_path()/"displaced");
+                fs::rename(held,root/"Local");
+                QTimer::singleShot(0,d,[]{if(auto* box=qobject_cast<QMessageBox*>(QApplication::activeModalWidget())){
+                    if(auto* yes=box->button(QMessageBox::Yes))yes->click();else box->accept();}});
+                reconfirm->click();
+                ok=retained(d)&&save->isEnabled()&&mail::children(root/"Local/草稿",false).size()==1&&mail::children(root.parent_path()/"displaced/草稿",false).empty();
                 if(doSave&&ok)save->click();else d->findChild<QPushButton*>("draftCancel")->click();
             });
             compose->trigger();
-            if(!ok||mail::children(held/"草稿",false).size()!=1||mail::children(root/"Local/草稿",false).size()!=(doSave?1u:0u))return false;
-            if(doSave){const auto saved=mail::readDraft(mail::children(root/"Local/草稿",false).front());
-                if(saved.from!="sender@example.invalid"||saved.to!="recipient@example.invalid"||saved.body!="Keep all input"||saved.attachments.size()!=1)return false;}
+            if(!ok||mail::children(root/"Local/草稿",false).size()!=(doSave?2u:1u))return false;
+            if(doSave){
+                int saved=0;
+                for(auto path:mail::children(root/"Local/草稿",false)){
+                    const auto msg=mail::readDraft(path);
+                    saved+=msg.from=="sender@example.invalid"&&msg.to=="recipient@example.invalid"&&msg.body=="Keep all input"&&msg.attachments.size()==1;
+                }
+                if(saved!=1)return false;
+            }
+            fs::rename(root/"Local",held);
+            fs::rename(root.parent_path()/"displaced",root/"Local");
             // Button, F5 and mixed repeated refreshes must all retain the wait.
             for(bool key:{false,false,true,true,false,true}){pressReload(key);if(!blockedActions())return false;}
             restore();for(bool key:{true,false}){pressReload(key);if(!blockedActions())return false;}
@@ -825,9 +928,7 @@ public:
             if(::chmod(root.c_str(),rootMode.st_mode&07777)||!failedBlocked)return false;
             pressReload(true);if(!blockedActions())return false;
             // Qt/programmatic selection changes are not a user's confirmation.
-            if(!ui.folders->topLevelItem(0))return false;
-            ui.folders->setCurrentItem(ui.folders->topLevelItem(0)->child(0));
-            if(!blockedActions())return false;
+            if(!automaticSelectionBlocked())return false;
             if(!selectByInput(root/"Local/草稿",doSave)||!compose->isEnabled())return false;
             const auto reference=selectedAccount->reference();pressReload(false);pressReload(true);
             if(!selectedAccount||!(selectedAccount->reference()==reference)||!compose->isEnabled())return false;
@@ -874,8 +975,8 @@ public:
             if(original.subject!="Retained synthetic input"||original.body!="Keep all input"||original.attachments.size()!=1)return false;
         }
         std::cout<<"UI recovery locale="<<code.toStdString()<<" repeatedReload=13x2 explicitSelection=mouse+keyboard retained=5fields cancelAdded=0 retryAdded=1 uncertainConfirmed=1 uncertainUnavailable=blocked+cancel frozen=4editors+attachment keyAndTextInsertion=blocked copySelection=available\n";
-        return mail::children(root/"Local/草稿",false).size()==3&&ui.messages->rowCount()==3&&
-            language("fr-FR")=="ja"&&language("zh-Hans-CN")=="zh"&&language("en_US")=="en"&&checkReview03(code)&&
+        return mail::children(root/"Local/草稿",false).size()==4&&ui.messages->rowCount()==4&&
+            language("fr-FR")=="ja"&&language("zh-Hans-CN")=="zh"&&language("en_US")=="en"&&g8(code)&&checkReview03(code)&&
             checkReview04Rules(code)&&checkReview04Drafts(code);
     }
 
@@ -894,8 +995,8 @@ public:
         };
         for(const auto* scenario:{"normal","external","exchange","internal-failure","folder-cancel","owned-exchange"}) {
             const auto data=root.parent_path()/(std::string("review04-rules-")+scenario)/"mail";
-            mail::makeFolder(data.parent_path());mail::initialize(data);
-            auto storage=std::make_shared<gg::registry::StorageLocator>(data,data.parent_path()/"config/gg-mail");
+            mail::makeFolder(data.parent_path());gg::migration2::create(data,data.parent_path()/"config/gg-mail-v2");
+            auto storage=std::make_shared<gg::registry::StorageLocator>(data,data.parent_path()/"config/gg-mail-v2");
             if(std::string_view(scenario)=="exchange"){gg::Account setup(data/"Local",storage);setup.save(setup.book());}
             auto probe=std::make_unique<Window>(data,true,storage,now);probe->show();QApplication::processEvents();
             if(!probe->selectByInput(data/"Local/受信")||probe->ui.messages->rowCount()!=1)return false;
@@ -920,52 +1021,84 @@ public:
                     if(auto* warning=qobject_cast<QMessageBox*>(QApplication::activeModalWidget())){++warnings;warning->accept();}
                 });
                 warningsTimer.start(0);
-                QTimer::singleShot(0,probe.get(),[&] {
-                    auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                QTimer::singleShot(0,&warningsTimer,[&] {
+                    QPointer<QDialog> dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
                     if(!dialog||dialog->objectName()!="ruleManager"){timerFailed=true;if(dialog)dialog->reject();return;}
                     dialogSeen=true;
                     try {
                         if(external&&!internal){exchange();injected=true;}
                         if(std::string_view(scenario)=="folder-cancel") {
-                            QTimer::singleShot(0,dialog,[&] {
-                                auto* editor=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                            auto* add=dialog->findChild<QPushButton*>("addRule");
+                            if(!add||!add->isEnabled()){timerFailed=true;dialog->reject();return;}
+                            QTimer::singleShot(0,&warningsTimer,[&] {
+                                QPointer<QDialog> editor=qobject_cast<QDialog*>(QApplication::activeModalWidget());
                                 if(!editor||editor->objectName()!="ruleEditor"){timerFailed=true;if(editor)editor->reject();return;}
-                                auto* action=editor->findChild<QComboBox*>("actionType");
-                                if(!action||action->findData("move")<0){timerFailed=true;editor->reject();return;}
-                                action->setCurrentIndex(action->findData("move"));
-                                auto* folders=editor->findChild<QComboBox*>("actionValue");
-                                if(!folders||folders->findData("受信")<0){timerFailed=true;editor->reject();return;}
-                                folders->setCurrentIndex(folders->findData("受信"));
-                                QTimer::singleShot(0,editor,[&] {
-                                    auto* name=qobject_cast<QInputDialog*>(QApplication::activeModalWidget());
-                                    if(!name){timerFailed=true;return;}name->setTextValue("CreatedThenCancelled");
-                                    for(auto* box:name->findChildren<QDialogButtonBox*>())if(auto* ok=box->button(QDialogButtonBox::Ok)){ok->click();return;}
-                                    timerFailed=true;name->reject();
-                                });
-                                editor->findChild<QPushButton*>("newFolder")->click();
-                                folderCreated=probe->selectedAccount->folders().contains("受信/CreatedThenCancelled");
-                                if(!cancel(editor))timerFailed=true;
+                                try {
+                                    auto* action=editor->findChild<QComboBox*>("actionType");
+                                    if(!action||action->findData("move")<0){timerFailed=true;editor->reject();return;}
+                                    action->setCurrentIndex(action->findData("move"));
+                                    auto* folders=editor->findChild<QComboBox*>("actionValue");
+                                    if(!folders||folders->findData("受信")<0){timerFailed=true;editor->reject();return;}
+                                    folders->setCurrentIndex(folders->findData("受信"));
+                                    auto* create=editor->findChild<QPushButton*>("newFolder");
+                                    if(!create||!create->isEnabled()){timerFailed=true;editor->reject();return;}
+                                    QTimer::singleShot(0,&warningsTimer,[&] {
+                                        QPointer<QDialog> active=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                                        try{
+                                            if(auto* name=qobject_cast<QInputDialog*>(active.data())){
+                                                name->setTextValue("CreatedThenCancelled");
+                                                for(auto* box:name->findChildren<QDialogButtonBox*>()){
+                                                    auto* ok=box->button(QDialogButtonBox::Ok);
+                                                    if(ok&&ok->isEnabled()){ok->click();return;}
+                                                }
+                                            }
+                                        }catch(...){timerFailed=true;}
+                                        timerFailed=true;if(active)active->reject();
+                                    });
+                                    create->click();
+                                    if(timerFailed||!editor||!probe->selectedAccount){timerFailed=true;if(editor)editor->reject();return;}
+                                    folderCreated=probe->selectedAccount->folders().contains("受信/CreatedThenCancelled");
+                                    if(!cancel(editor))timerFailed=true;
+                                }catch(...){timerFailed=true;if(editor)editor->reject();}
                             });
-                            dialog->findChild<QPushButton*>("addRule")->click();
+                            add->click();
+                            if(timerFailed||!dialog){timerFailed=true;if(dialog)dialog->reject();return;}
                             if(!cancel(dialog))timerFailed=true;
-                        }else dialog->findChild<QPushButton*>("saveRules")->click();
-                    }catch(...){timerFailed=true;dialog->reject();}
+                        }else{
+                            auto* save=dialog->findChild<QPushButton*>("saveRules");
+                            if(!save||!save->isEnabled()){timerFailed=true;dialog->reject();return;}
+                            save->click();
+                        }
+                    }catch(...){timerFailed=true;if(dialog)dialog->reject();}
                 });
-                probe->findChild<QAction*>("manageRules")->trigger();warningsTimer.stop();
+                auto* manage=probe->findChild<QAction*>("manageRules");
+                if(!manage||!manage->isEnabled())return false;
+                manage->trigger();warningsTimer.stop();
                 if(timerFailed||!dialogSeen)return false;
                 const bool selected=probe->folder>=0&&probe->directories.at(probe->folder).path==data/"Local/受信";
                 const bool preserved=external&&tree(base)==foreign;
                 if(external) {
                     if(!injected||!preserved||selected||probe->compose->isEnabled()||!probe->blockedActions())return false;
                     probe->pressReload(false);probe->pressReload(true);if(!probe->blockedActions())return false;
-                    probe->ui.folders->setCurrentItem(probe->ui.folders->topLevelItem(0)->child(0));
-                    if(!probe->blockedActions()||!probe->selectByInput(data/"Local/受信",true)||probe->ui.messages->rowCount()!=1)return false;
+                    if(probe->ui.folders->topLevelItemCount()!=0||!probe->directories.empty())return false;
+                    if(!probe->blockedActions()||probe->selectByInput(data/"Local/受信",true)||
+                       !probe->blockedActions()||tree(base)!=foreign)return false;
+                    const auto retained=base.parent_path()/"retained-foreign";
+                    fs::rename(base,retained);
+                    fs::rename(base.parent_path()/"held-base",base);probe->pressReload(true);
+                    if(!probe->blockedActions()||!probe->automaticSelectionBlocked())return false;
+                    if(!probe->selectByInput(data/"Local/受信",true)||probe->ui.messages->rowCount()!=1||
+                       !probe->selectedAccount||probe->selectedAccount->base!=base||probe->batch.errors||
+                       !probe->compose->isEnabled()||!probe->ui.compose->isEnabled()||
+                       probe->ui.body->toPlainText().isEmpty()||tree(retained)!=foreign)return false;
+                    probe->filters->aboutToShow();
+                    if(!manage->isEnabled())return false;
                 }else {
-                    if(!selected||probe->ui.messages->rowCount()!=1||probe->batch.errors||probe->ui.body->toPlainText().isEmpty()||!probe->compose->isEnabled())return false;
+                    if(!selected||!probe->selectedAccount||probe->ui.messages->rowCount()!=1||probe->batch.errors||probe->ui.body->toPlainText().isEmpty()||!probe->compose->isEnabled())return false;
                     if(probe->ui.statusbar->currentMessage()==tr("選択していた保存先が変更されました。一覧で保存先を選び直してください。"))return false;
-                    if(std::string_view(scenario)=="normal"&&(warnings||!fs::exists(base/"rules/current.json")))return false;
-                    if(internal&&(!injected||warnings!=1||fs::exists(base/"rules/current.json")))return false;
-                    if(std::string_view(scenario)=="folder-cancel"&&(!folderCreated||warnings||fs::exists(base/"rules/current.json")))return false;
+                    if(std::string_view(scenario)=="normal"&&(warnings||probe->selectedAccount->history().isEmpty()))return false;
+                    if(internal&&(!injected||warnings!=1||!probe->selectedAccount->history().isEmpty()))return false;
+                    if(std::string_view(scenario)=="folder-cancel"&&(!folderCreated||warnings||!probe->selectedAccount->history().isEmpty()))return false;
                 }
                 std::cout<<"REVIEW04 UI locale="<<code.toStdString()<<" rules="<<scenario<<" round="<<round+1<<" preserved-selection="<<(!external&&selected)
                     <<" inbox="<<probe->ui.messages->rowCount()<<" body="<<!probe->ui.body->toPlainText().isEmpty()<<" compose="<<probe->compose->isEnabled()
@@ -980,8 +1113,8 @@ public:
         auto fixture=[&](const std::string& name) {
             const auto data=root.parent_path()/("review03-ui-"+name)/"MailData";
             mail::makeFolder(data.parent_path());
-            mail::initialize(data);
-            auto storage=std::make_shared<gg::registry::StorageLocator>(data,data.parent_path()/"config/gg-mail");
+            gg::migration2::create(data,data.parent_path()/"config/gg-mail-v2");
+            auto storage=std::make_shared<gg::registry::StorageLocator>(data,data.parent_path()/"config/gg-mail-v2");
             auto window=std::make_unique<Window>(data,true,std::move(storage),now);
             window->show();QApplication::processEvents();return window;
         };
@@ -1005,7 +1138,8 @@ public:
         for(const auto& scenario:{"invalid","internal","exchange"}) {
             auto probe=fixture(scenario);
             const auto base=probe->selectedAccount->base;
-            if(fs::exists(base)||emls(probe->root))return false;
+            if(!fs::exists(base)||emls(probe->root))return false;
+            const auto baseTime=fs::last_write_time(base);
             bool fired=false,preserved=false;
             if(std::string_view(scenario)!="invalid")probe->operationCheckpoint=[&](const char* stage) {
                 if(fired||std::string_view(stage)!="after-lock")return;
@@ -1030,7 +1164,7 @@ public:
             if(std::string_view(scenario)=="exchange") {
                 if(chosen||probe->compose->isEnabled())return false;
             }else if(!chosen||probe->ui.messages->rowCount()!=1||probe->batch.errors||!probe->compose->isEnabled()||
-                (std::string_view(scenario)=="invalid"&&fs::exists(base)))return false;
+                (std::string_view(scenario)=="invalid"&&fs::last_write_time(base)!=baseTime))return false;
             std::cout<<"REVIEW03 UI locale="<<code.toStdString()<<" item=5 scenario="<<scenario<<" inbox="<<probe->ui.messages->rowCount()<<
                 " errors="<<probe->batch.errors<<" compose="<<probe->compose->isEnabled()<<" added="<<emls(probe->root)<<" ownedBase="<<fs::exists(base)<<"\n";
         }
@@ -1039,8 +1173,10 @@ public:
             const auto held=probe->root.parent_path()/"original-local";
             fs::rename(probe->root/"Local",held);mail::makeFolder(probe->root/"Local");
             for(const auto& name:mail::topNames)if(name!="User")mail::makeFolder(probe->root/"Local"/name);
-            probe->sampleArrival(false,false);
             probe->pressReload(key);
+            if(!probe->blockedActions()||probe->selectByInput(probe->root/"Local/受信",key))return false;
+            fs::rename(probe->root/"Local",probe->root.parent_path()/"foreign");
+            fs::rename(held,probe->root/"Local");probe->pressReload(key);
             if(!probe->blockedActions()||!probe->selectByInput(probe->root/"Local/受信",key)||
                 probe->ui.messages->rowCount()!=1||probe->batch.errors||!probe->compose->isEnabled())return false;
             std::cout<<"REVIEW03 UI locale="<<code.toStdString()<<" item=7 reloads=1 input="<<(key?"key":"mouse")<<" inbox=1 errors=0 compose=1\n";
@@ -1048,7 +1184,7 @@ public:
         for(const auto* phase:{"base","draft"})for(const auto* action:{"retry","cancel","continued","exchange"}) {
             auto probe=fixture(std::string("prepare-")+phase+"-"+action);
             if(std::string_view(phase)=="draft") {
-                fs::remove(probe->root/"Local/草稿");probe->pressReload(false);
+                probe->pressReload(false);
                 if(!probe->selectByInput(probe->root/"Local/受信"))return false;
             }
             bool failed=false,controls=false,recovered=false,message=false;
@@ -1164,8 +1300,8 @@ public:
     bool checkReview04Drafts(const QString& code) {
         auto fixture=[&](const std::string& name) {
             const auto data=root.parent_path()/("review04-draft-ui-"+name)/"MailData";
-            mail::makeFolder(data.parent_path());mail::initialize(data);
-            auto storage=std::make_shared<gg::registry::StorageLocator>(data,data.parent_path()/"config/gg-mail");
+            mail::makeFolder(data.parent_path());gg::migration2::create(data,data.parent_path()/"config/gg-mail-v2");
+            auto storage=std::make_shared<gg::registry::StorageLocator>(data,data.parent_path()/"config/gg-mail-v2");
             auto window=std::make_unique<Window>(data,true,std::move(storage),now);
             window->show();QApplication::processEvents();return window;
         };
@@ -1184,7 +1320,7 @@ public:
         };
         for(bool legacy:{false,true})for(bool exchange:{false,true}){
             auto probe=fixture(std::string(legacy?"legacy":"base")+(exchange?"-exchange":"-continue"));
-            if(legacy){fs::remove(probe->root/"Local/草稿");probe->pressReload(false);
+            if(legacy){probe->pressReload(false);
                 if(!probe->selectByInput(probe->root/"Local/受信"))return false;}
             bool fault=true;int attempts=0;
             const auto boundary=legacy?"before-draft-directory-sync":"before-preparation-sync";
@@ -1217,8 +1353,9 @@ public:
             if(!failAndCancel("Cancelled first body",false)||attempts!=1)return false;
             if(!probe->selectByInput(probe->root/"Local/受信")||!probe->compose->isEnabled())return false;
             if(exchange){
-                if(!failAndCancel("Replacement must remain untouched",true)||attempts!=1||probe->selectedAccount->writable())return false;
-                const auto target=legacy?probe->root/"Local/草稿":probe->selectedAccount->base;
+                const auto baseBefore=probe->selectedAccount->base;
+                if(!failAndCancel("Replacement must remain untouched",true)||attempts!=1||(probe->selectedAccount&&probe->selectedAccount->writable()))return false;
+                const auto target=legacy?probe->root/"Local/草稿":baseBefore;
                 std::ifstream marker(target/"foreign-marker",std::ios::binary);
                 if(std::string(std::istreambuf_iterator<char>(marker),{})!="Synthetic replacement")return false;
                 probe->operationCheckpoint={};
@@ -1245,6 +1382,20 @@ public:
         return true;
     }
 
+#ifdef GG_GENERATION_UI_TEST
+    bool checkHistory(){
+        bool held=false;
+        QTimer t;connect(&t,&QTimer::timeout,this,[&]{
+            auto* dlg=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if(!dlg||dlg->objectName()!="historyDialog")return;
+            auto* table=dlg->findChild<QTableWidget*>("historyTable");
+            held=table&&table->rowCount()>0&&table->selectedItems().empty();
+            QKeyEvent key(QEvent::KeyPress,Qt::Key_Escape,Qt::NoModifier);
+            QApplication::sendEvent(dlg,&key);
+        });
+        t.start(10);findChild<QAction*>("storageHistory")->trigger();t.stop();
+        return held&&compose->isEnabled();
+    }
     bool checkResources(int limit,rlim_t expectedHard) {
         int stage=0;
         try {
@@ -1252,8 +1403,6 @@ public:
             while(const auto* item=::readdir(d))if(std::string_view(item->d_name)!="."&&std::string_view(item->d_name)!="..")++n;
             ::closedir(d);return n;};
         struct rlimit effective{};if(::getrlimit(RLIMIT_NOFILE,&effective)||effective.rlim_cur!=rlim_t(limit)||effective.rlim_max!=expectedHard)return false;
-        for(int i=1;i<40;++i){const auto a=root/("Mailbox"+std::to_string(i));mail::makeFolder(a);
-            for(const auto& name:mail::topNames)if(name!="User")mail::makeFolder(a/name);}
         stage=1;pressReload(false);
         if(selections.size()!=40||ui.folders->topLevelItemCount()!=40)return false;
         const auto normalCount=selections.size();
@@ -1266,8 +1415,10 @@ public:
             }
             return result;
         };
+        std::map<fs::path,std::map<fs::path,std::string>> metadata;
         std::map<fs::path,std::pair<gg::AccountReference,std::map<fs::path,std::string>>> untouched;
         for(const auto& [account,reference]:selections)if(account!=root/"Local"&&account!=root/"Mailbox9")untouched.emplace(account,std::make_pair(reference,snapshot(account)));
+        for(const auto& [a,e]:untouched)metadata[a]=snapshot(e.first.storage.base);
         const auto source=root.parent_path()/"filter.txt";
         {QFile f(display(source));const QByteArray bytes="\xef\xbb\xbf" "Synthetic\r\n\t\"From:\" が \"sender@example.invalid\" である\r\n\t→ \"受信\"に移動する\r\n";
             if(!f.open(QIODevice::WriteOnly)||f.write(bytes)!=bytes.size())return false;}
@@ -1307,7 +1458,7 @@ public:
         }
         stage=5;for(const auto& [account,expected]:untouched){
             gg::Account current(expected.first,locator);
-            if(snapshot(account)!=expected.second||fs::exists(current.base))return false;
+            if(snapshot(account)!=expected.second||snapshot(current.base)!=metadata.at(account))return false;
         }
         // A value captured by the list cannot silently adopt a later entity.
         const auto other=root/"Mailbox39",held=root.parent_path()/"fd-held";
@@ -1336,15 +1487,20 @@ public:
         // R2 must remain isolated even under the smaller descriptor limit.
         auto boxes=locator->list();auto local=std::find_if(boxes.begin(),boxes.end(),[&](const auto& box){return box.account==root/"Local";});
         if(local==boxes.end())return false;
-        auto registered=locator->registerMailbox(local->token,0);
-        const auto manifest=root/".ggmail/profiles/default/manifest.json";
-        const auto binding=root.parent_path()/"config/gg-mail/profiles"/registered.profileId.toStdString()/"binding.json";
+        auto registered=locator->registerMailbox(local->token,locator->view().revision);
+        auto tip=[&](const fs::path& path,const QString& name){
+            auto snapshot=gg::generation::inspect({path,{},registered.profileId,locator->installationId(),name});
+            mail::ensure(snapshot.heads.size()==1&&snapshot.pending.isEmpty()&&snapshot.uncertain.isEmpty());
+            return path/"commits"/(snapshot.heads.first().toStdString()+".json");
+        };
+        const auto manifest=tip(root/".ggmail/profiles/default/catalog","catalog");
+        const auto binding=tip(locator->config()/"profiles"/registered.profileId.toStdString()/"binding","binding");
         auto bytes=[](const fs::path& path){return mail::draft_detail::readFile(path,4*1024*1024);};
         const auto oldManifest=bytes(manifest),oldBinding=bytes(binding);
         const auto retained=root/"retained";fs::rename(root/"Local",retained);mail::makeFolder(root/"Local");
         for(const auto& name:mail::topNames)if(name!="User")mail::makeFolder(root/"Local"/name);
         pressReload(false);pressReload(true);
-        auto restarted=std::make_shared<gg::registry::StorageLocator>(root,root.parent_path()/"config/gg-mail");
+        auto restarted=std::make_shared<gg::registry::StorageLocator>(root,root.parent_path()/"config/gg-mail-v2");
         int isolated=0;
         for(const auto& box:restarted->list())if(box.account==root/"Local"||box.account==retained){if(box.writable||!box.needsReview)return false;++isolated;}
         if(isolated!=2||mail::children(retained/"草稿",false).size()!=2||!mail::children(root/"Local/草稿",false).empty())return false;
@@ -1356,11 +1512,13 @@ public:
         }catch(const gg::registry::Error& e){std::cerr<<"FD failure stage="<<stage<<" code="<<int(e.code)<<std::endl;throw;}
         catch(...){std::cerr<<"FD failure stage="<<stage<<" nonregistry"<<std::endl;throw;}
     }
+#endif
 
 };
 
 int main(int argc, char **argv) {
     ::umask(0077);
+#ifdef GG_GENERATION_UI_TEST
     // Fork before Qt owns any thread or descriptor. This path is reachable
     // only by the existing synthetic self-test, never ordinary UI operation.
     int resourceTestLimit=0;rlim_t resourceTestHard=0;
@@ -1374,11 +1532,13 @@ int main(int argc, char **argv) {
         const auto pid=::fork();if(pid<0)return 6;
         if(pid==0){struct rlimit value{};if(::getrlimit(RLIMIT_NOFILE,&value)||value.rlim_max<rlim_t(limit))return 6;
             resourceTestHard=value.rlim_max;value.rlim_cur=limit;if(::setrlimit(RLIMIT_NOFILE,&value))return 6;resourceTestLimit=limit;break;}
-        int status=0;while(::waitpid(pid,&status,0)<0){if(errno!=EINTR)return 6;}
-        if(!WIFEXITED(status)||WEXITSTATUS(status))return 6;
+        int status=0;pid_t waited;
+        do{waited=::waitpid(pid,&status,0);}while(waited<0&&errno==EINTR);
+        if(waited!=pid||!WIFEXITED(status)||WEXITSTATUS(status)!=0)return 6;
         struct rlimit parentAfter{};if(::getrlimit(RLIMIT_NOFILE,&parentAfter)||
             parentBefore.rlim_cur!=parentAfter.rlim_cur||parentBefore.rlim_max!=parentAfter.rlim_max)return 6;
     }
+#endif
     QApplication app(argc, argv);
     QApplication::setApplicationName("GG-Mail");
     QApplication::setApplicationVersion(QStringLiteral(GG_MAIL_VERSION));
@@ -1387,14 +1547,17 @@ int main(int argc, char **argv) {
     bool test = args.removeAll("--self-test") > 0;
     bool sample = args.removeAll("--demo") > 0 || test;
     QString code = language(QLocale::system().uiLanguages().value(0));
-    QString path = QDir::home().filePath("MailData");
+    QString path = QDir::home().filePath("MailData-GG2");
+    if(!sample&&QFile::exists("/.flatpak-info")&&QDir::isAbsolutePath(qEnvironmentVariable("XDG_DATA_HOME")))
+        path=QDir(qEnvironmentVariable("XDG_DATA_HOME")).filePath("gg-mail/MailData");
     while (!args.isEmpty()) {
         const auto option = args.takeFirst();
         if (option == "--lang" && !args.isEmpty()) {
             code = args.takeFirst();
             if (code != "ja" && code != "en" && code != "zh") return 2;
         } else if (option == "--data-dir" && !args.isEmpty() && !sample) {
-            path = QDir::cleanPath(args.takeFirst());
+            path = args.takeFirst();
+            if(path!=QDir::cleanPath(path))return 2;
             if (!QDir::isAbsolutePath(path) || path == "/") return 2;
         } else {
             std::cerr << "mail-files [--lang ja|en|zh] [--demo | --data-dir /path | --self-test]\n";
@@ -1429,7 +1592,30 @@ int main(int argc, char **argv) {
             path = temp->filePath("MailData");
         }
         fs::path root(path.toStdString());
-        mail::initialize(root);
+        auto config=sample?fs::path(temp->filePath("config/gg-mail-v2").toStdString()):gg::registry::StorageLocator::configurationRoot();
+        if(sample){
+#ifdef GG_GENERATION_UI_TEST
+            if(resourceTestLimit){
+                auto source=root.parent_path()/"synthetic-source";
+                mail::initialize(source);
+                for(int i=1;i<40;++i){
+                    const auto a=source/("Mailbox"+std::to_string(i));
+                    mail::makeFolder(a);
+                    for(const auto& name:mail::topNames)if(name!="User")mail::makeFolder(a/name);
+                }
+                gg::migration2::execute(gg::migration2::plan(source,root,config));
+            }else
+#endif
+            gg::migration2::create(root,config);
+        }else{
+            auto format=gg::migration2::detect(root);
+            if(format!=gg::migration2::Format::Ready&&format!=gg::migration2::Format::Legacy){
+                fs::path target;
+                if(!gg::setupStorage(nullptr,root,config,target))return 0;
+                root=target;
+            }
+        }
+        auto locator=std::make_shared<gg::registry::StorageLocator>(root,config);
         if (sample) {
             mail::Message m;
             m.from = "demo@example.org";
@@ -1437,20 +1623,22 @@ int main(int argc, char **argv) {
             m.subject = QCoreApplication::translate("Window", "草稿の動作確認").toStdString();
             m.body = QCoreApplication::translate("Window", "このメールはデモ用です。終了するとデモ内の草稿は消えます。").toStdString()
                        + "\n\n日本語 / English / 中文";
-            mail::createDraft(root, root / "Local", m);
+            gg::Account(root/"Local",locator).createDraft(m);
         }
-        gg::registry::IdSource ids=gg::registry::newId;
         std::function<QDateTime()> clock=[]{return QDateTime::currentDateTimeUtc();};
         if(sample){
             clock=[]{return QDateTime::fromSecsSinceEpoch(*mail::runtime::injectedTime()).toUTC();};
         }
-        auto locator=std::make_shared<gg::registry::StorageLocator>(root,
-            sample?fs::path(temp->filePath("config/gg-mail").toStdString()):fs::path{},std::move(ids));
         Window w(root, sample,locator,std::move(clock));
         w.show();
         if (test) {
             app.processEvents();
-            if (!(resourceTestLimit?w.checkResources(resourceTestLimit,resourceTestHard):w.check(code))) return 4;
+#ifdef GG_GENERATION_UI_TEST
+            if(resourceTestLimit&&!w.checkResources(resourceTestLimit,resourceTestHard))return 4;
+            if(!resourceTestLimit&&!w.checkHistory())return 4;
+#else
+            if(!w.check(code))return 4;
+#endif
             std::cout << "PASS Qt " << qVersion() << " locale=" << code.toStdString() << '\n';
             return 0;
         }

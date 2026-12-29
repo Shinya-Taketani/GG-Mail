@@ -1,3 +1,4 @@
+#include "legacy_fixture.hpp"
 #include "application/storage_locator.hpp"
 #include "adapters/registry_io.hpp"
 #include "filestore.hpp"

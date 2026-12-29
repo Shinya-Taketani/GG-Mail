@@ -54,7 +54,7 @@ def checked_entries(archive):
         if not item.flag_bits & 0x800:
             name = name.encode("cp437").decode("cp932")
         parts = tuple(name.removesuffix("/").split("/"))
-        if any(part.casefold() in (MARKER, ".ggmail") for part in parts):
+        if any(part.casefold() in (MARKER, ".ggmail", ".ggmail-v2.json") for part in parts):
             raise InvalidArchive("管理領域の予約名が含まれています。")
         if (len(parts) > 64 or len(name.encode()) > 4095 or
                 any(part in ("", ".", "..") or len(part.encode()) > 255 or

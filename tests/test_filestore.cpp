@@ -1,4 +1,6 @@
+#include "legacy_fixture.hpp"
 #include "filestore.hpp"
+#include "generation_fixture.hpp"
 #include <QTemporaryDir>
 #include <sys/file.h>
 #include <sys/resource.h>
@@ -82,13 +84,14 @@ void verifySource(const Account& a) {
 
 void manual(const Account& a, const Account& b) {
     const auto root=a.account.parent_path();
+    const auto initial=generation_fixture::tree(root/".ggmail");
     auto book=a.book();
     CHECK(book["rules"].toArray().isEmpty() && !book["autoIn"].toBool() && !book["autoOut"].toBool());
     book["rules"]=Arr{rule()};
     Job job;
     const auto proposed=a.trial(inbox,book,job);
     CHECK(proposed.matched==2 && proposed.items.size()==3 && proposed.changed==2);
-    CHECK(!fs::exists(root/".ggmail"));
+    CHECK(generation_fixture::tree(root/".ggmail")==initial&&a.state().isEmpty()&&a.history().isEmpty());
     verifySource(a);
     a.save(book);
     CHECK(!fs::exists(a.base/"state.json"));
@@ -110,7 +113,7 @@ void manual(const Account& a, const Account& b) {
     CHECK(a.apply(one,cancelled).cancelled && a.state().isEmpty());
     CHECK(a.apply(one,job).committed==1);
     CHECK(refused([&]{ a.apply(one,job); }));
-    Account reopened(a.account);
+    Account reopened(a.account,std::make_shared<registry::StorageLocator>(root,a.locator->config()));
     const auto current=load(reopened), moved=load(reopened,"受信/見積"), copies=load(reopened,"受信/控え");
     CHECK(current.size()==2 && current[0].id==rows[0].id);
     CHECK(moved.size()==1 && moved[0].id==rows[1].id && moved[0].state["mark"].toBool());
@@ -119,9 +122,9 @@ void manual(const Account& a, const Account& b) {
     CHECK(copies[0].msg.attachments.size()==1 && !copies[0].msg.missing);
     CHECK(load(b).size()==3 && b.state().isEmpty() && b.book()["rules"].toArray().isEmpty());
     verifySource(reopened);
-    CHECK(reopened.undo()>0);
+    CHECK(reopened.undo(reopened.confirmUndo())>0);
     CHECK(load(a).size()==3 && load(a,"受信/見積").isEmpty() && load(a,"受信/控え").isEmpty());
-    CHECK(refused([&]{ a.undo(); }));
+    CHECK(refused([&]{ a.undo(a.confirmUndo()); }));
     verifySource(a);
 }
 void versions(const Account& a) {
@@ -139,7 +142,7 @@ void versions(const Account& a) {
     CHECK(preview(a,inbox).matched==0);
     auto restored=firstBook;
     restored["version"]=history[0];
-    a.save(restored);
+    a.save(restored,history[1]);
     CHECK(a.history().size()==3 && preview(a,inbox).matched==2);
     const auto current=a.book();
     auto pending=current;
@@ -185,13 +188,13 @@ void automatic(const Account& a) {
     CHECK(event(Event::NewInbox,idIn)==1);
     CHECK(!event(Event::NewInbox,idIn));
     CHECK(load(a,"受信/控え").size()==1);
-    CHECK(a.undo()>0 && !event(Event::NewInbox,idIn));
+    CHECK(a.undo(a.confirmUndo())>0 && !event(Event::NewInbox,idIn));
     CHECK(load(a).size()==3 && load(a,"受信/控え").isEmpty());
     CHECK(!event(Event::Draft,idSent) && !event(Event::Pending,idSent));
     CHECK(event(Event::AcceptedSent,idSent)==1);
     CHECK(!event(Event::AcceptedSent,idSent));
     CHECK(load(a,"送信済み").isEmpty() && load(a,"受信/控え").size()==1);
-    CHECK(a.undo()>0 && !event(Event::AcceptedSent,idSent));
+    CHECK(a.undo(a.confirmUndo())>0 && !event(Event::AcceptedSent,idSent));
     CHECK(load(a,"送信済み").size()==1);
     verifySource(a);
 }
@@ -259,15 +262,19 @@ void boundaries(const Account& a, const fs::path& parent) {
 
 // S08: unsafe sibling permissions must remain rejected under every caller umask.
 void permissionIsolation(const fs::path& parent) {
-    const auto root=parent/"permission-isolation";
-    mail::initialize(root);
-    fixture(root/"Local");
+    const auto source=parent/"permission-source",root=parent/"permission-isolation";
+    mail::initialize(source);
+    fixture(source/"Local");
     const auto extra=root/"Extra",sentinel=extra/"untouched.bin";
-    writeMock(sentinel,"permission-sentinel");
+    writeMock(source/"Extra"/sentinel.filename(),"permission-sentinel");
+    const auto config=parent/"permission-config/gg-mail-v2";
+    migration2::execute(migration2::plan(source,root,config));
+    CHECK(!fs::exists(source/".ggmail"));
     privateFixture(root/"Local");privateFixture(extra);
-    auto locator=std::make_shared<registry::StorageLocator>(root,parent/"permission-config/gg-mail");
+    auto locator=std::make_shared<registry::StorageLocator>(root,config);
     Account healthy(root/"Local",locator),unsafe(extra,locator);
     const auto unsafeBase=unsafe.base;
+    const auto initial=generation_fixture::tree(unsafeBase);
     CHECK(!::chmod(extra.c_str(),0775));
     auto unchanged=[&] {
         struct stat info{};
@@ -275,7 +282,7 @@ void permissionIsolation(const fs::path& parent) {
         CHECK(mail::draft_detail::readFile(sentinel,4096)=="permission-sentinel");
         int entries=0;
         for(const auto& entry:fs::directory_iterator(extra)){CHECK(entry.path()==sentinel);++entries;}
-        CHECK(entries==1&&!fs::exists(unsafeBase));
+        CHECK(entries==1&&generation_fixture::tree(unsafeBase)==initial&&!fs::exists(source/".ggmail"));
     };
     auto checkList=[&](const std::shared_ptr<registry::StorageLocator>& current) {
         bool foundHealthy=false,foundUnsafe=false;
@@ -296,7 +303,7 @@ void permissionIsolation(const fs::path& parent) {
     auto book=healthy.book();book["rules"]=Arr{rule()};healthy.save(book);
     Job job;const auto plan=healthy.trial(inbox,healthy.book(),job);
     CHECK(plan.matched==2&&healthy.apply(plan,job).committed==2);
-    CHECK(healthy.undo()>0&&load(healthy).size()==3&&
+    CHECK(healthy.undo(healthy.confirmUndo())>0&&load(healthy).size()==3&&
           load(healthy,"受信/見積").isEmpty()&&load(healthy,"受信/控え").isEmpty());
     verifySource(healthy);
     const auto drafts=healthy.account/"草稿";
@@ -305,7 +312,7 @@ void permissionIsolation(const fs::path& parent) {
     CHECK(saved.parent_path()==drafts&&mail::readDraft(saved).body==message.body);
     CHECK(mail::children(drafts,false).size()==before+1);
 
-    auto reload=std::make_shared<registry::StorageLocator>(root,parent/"permission-config/gg-mail");
+    auto reload=std::make_shared<registry::StorageLocator>(root,config);
     checkList(reload);
     Account reopened(healthy.account,reload);CHECK(reopened.writable()&&load(reopened).size()==3);
     reopened.createFolder("受信/Reloaded");
@@ -322,12 +329,16 @@ int main() {
         QTemporaryDir temp;
         CHECK(temp.isValid());
         fs::path parent(temp.path().toStdString());
-        auto root=parent/"MailData";
-        mail::initialize(root);
-        fixture(root/"アカウントA");
-        fixture(root/"アカウントB");
+        auto source=parent/"MailData",root=parent/"M2";
+        mail::initialize(source);
+        fixture(source/"アカウントA");
+        fixture(source/"アカウントB");
+        const auto config=parent/"gg-mail-v2";
+        migration2::execute(migration2::plan(source,root,config));
+        CHECK(!fs::exists(source/".ggmail"));
         privateFixture(root/"アカウントA");privateFixture(root/"アカウントB");
-        Account a(root/"アカウントA"),b(root/"アカウントB");
+        auto locator=std::make_shared<registry::StorageLocator>(root,config);
+        Account a(root/"アカウントA",locator),b(root/"アカウントB",locator);
         stage="manual";
         manual(a,b);
         stage="versions";

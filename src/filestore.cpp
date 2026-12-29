@@ -706,16 +706,15 @@ RuleHistory books(const BoxRead& box,const QString& requested={}) {
     while(!id.isEmpty()){
         ensure(validId(id)&&!seen.contains(id)&&seen.size()<10000);
         seen.insert(id);out.ids<<id;
-        Obj data;
-        if(box.stream){
-            registry::require(box.rules.refs.contains(id)&&box.rules.origins.contains(id));
-            data=generation::readObject(*box.stream,box.rules.refs.value(id));
-        }else data=json(a.base/"rules"/str(id)/"rules.json");
+        if(box.stream)registry::require(box.rules.refs.contains(id)&&box.rules.origins.contains(id));
+        const auto data=box.stream?generation::readObject(*box.stream,box.rules.refs.value(id)):
+            json(a.base/"rules"/str(id)/"rules.json");
         checkBook(data,owner,id);
-        out.versions.append({id,data["time"].toString(),data["rules"].toArray().size()});
+        // 旧版では time を省略できる。表示のための読取りで null を追加しない。
+        out.versions.append({id,data.value("time").toString(),data.value("rules").toArray().size()});
         if(out.ids.size()==1)out.current=data;
         if(id==requested){out.requested=data;out.restoredFrom=box.rules.origins.value(id);}
-        id=data["previous"].toString();
+        id=data.value("previous").toString();
     }
     ensure(requested.isEmpty()||!out.requested.isEmpty());
     return out;

@@ -27,8 +27,11 @@ void blocked(QWidget* parent){
 }
 // One outstanding request per modal window. Do not let a close or a delayed
 // completion dispatch the result to a different selection.
-template<class F> void work(QWidget* parent,F task){
+template<class F> void work(QWidget* parent,F task,const char* waitName=nullptr){
     QDialog wait(parent);
+    // 自己試験が異常を検出しても、ワーカーの待機画面を強制終了させない。
+    wait.setProperty("ggWorkerWait",true);
+    if(waitName)wait.setObjectName(waitName);
     wait.setWindowTitle(tr("照合中"));
     wait.setWindowModality(Qt::ApplicationModal);
     wait.setWindowFlag(Qt::WindowCloseButtonHint,false);
@@ -177,7 +180,7 @@ void storageHistory(QWidget* parent,const std::shared_ptr<registry::StorageLocat
                 snap=generation::inspect(stream);
                 valid();
                 order=snap.pending+snap.uncertain+ancestry(snap);
-            });
+            },"historyInitialWait");
             if(generation::space(stream.path,4*1024*1024,snap.entries)!=generation::Capacity::Normal)
                 detail->setPlainText(tr("空き容量または世代数が上限に近づいています。全履歴を退避してください。"));
         }

@@ -263,6 +263,58 @@ void failures(){
 QString stamp(const fs::path& p){
     auto v=registry::io::Directory(p).identity();return v.device+"-"+v.inode;
 }
+void checkHistoryReads(const Case& c,const Account& a,const Obj& older,const Obj& newer){
+    const auto before=tree(c.dir);
+    const auto stream=generation_fixture::stream(a);
+    // 現行版は移行時に再束縛した保存本体、旧2版は移行前の入力を比較基準にする。
+    const auto current=generation::body(stream,generation::inspect(stream),"rules");
+    CHECK(current.value("time")==newer.value("time"));
+    const QList<Obj> expected{current,newer,older};
+    QStringList ids;
+    for(const auto& book:expected)ids.append(book.value("version").toString());
+    CHECK(registry::uuid4(ids.first())&&ids.first()!=ids.at(1)&&ids.first()!=ids.at(2));
+    for(int pass=0;pass<2;++pass){
+        CHECK(a.history()==ids);
+        const auto display=a.ruleVersions();
+        CHECK(display.size()==expected.size());
+        CHECK(a.book()==current);
+        for(qsizetype i=0;i<expected.size();++i){
+            const auto& book=expected.at(i);
+            const auto actual=a.book(ids.at(i));
+            CHECK(display.at(i).id==ids.at(i));
+            CHECK(display.at(i).count==book.value("rules").toArray().size());
+            CHECK(actual.keys()==book.keys());
+            if(book.contains("time")){
+                CHECK(actual.value("time").isString());
+                CHECK(display.at(i).time==book.value("time").toString());
+            }else{
+                CHECK(!actual.contains("time"));
+                CHECK(display.at(i).time.isEmpty());
+            }
+            CHECK(actual==book);
+        }
+        CHECK(a.history()==ids);
+        CHECK(tree(c.dir)==before);
+    }
+}
+void datedHistory(){
+    Case c;
+    const auto rules=c.source/profile/"accounts"/k.toStdString()/"rules";
+    const auto first=uuid(),second=uuid();
+    const Obj older{{"format",1},{"owner","Local"},{"version",first},{"previous",""},
+                    {"rules",Arr{}},{"bindings",Obj{}},{"time","2024-01-02T03:04:05.678Z"}};
+    auto newer=older;newer["version"]=second;newer["previous"]=first;
+    newer["time"]="2024-02-03T04:05:06+09:00";
+    object(rules/first.toStdString()/"rules.json",older);
+    object(rules/second.toStdString()/"rules.json",newer);
+    object(rules/"current.json",{{"version",second}});
+    const auto original=tree(c.source);
+    m::execute(c.plan());
+    const Account a(c.target/"Local",std::make_shared<StorageLocator>(c.target,c.config));
+    CHECK(a.writable());
+    checkHistoryReads(c,a,older,newer);
+    CHECK(tree(c.source)==original);
+}
 void history(){
     Case c;
     auto local=c.source/"Local",base=c.source/profile/"accounts"/k.toStdString();
@@ -276,7 +328,9 @@ void history(){
     older["bindings"]=Obj{{"受信/Billing",stamp(local/"受信/Billing")}};
     older["autoIn"]=true;
     auto newer=older;newer["version"]=second;newer["previous"]=first;
-    auto rule=older["rules"].toArray().first().toObject();rule["name"]="renamed";newer["rules"]=Arr{rule};
+    CHECK(older.value("rules").toArray().size()==1);
+    auto rule=older.value("rules").toArray().first().toObject();rule["name"]="renamed";newer["rules"]=Arr{rule};
+    CHECK(!older.contains("time")&&!newer.contains("time"));
     object(base/"rules"/first.toStdString()/"rules.json",older);
     object(base/"rules"/second.toStdString()/"rules.json",newer);
     object(base/"rules/current.json",{{"version",second}});
@@ -285,7 +339,7 @@ void history(){
     auto run=uuid(),copy=uuid();
     Obj item{{"source","受信/file.txt"},{"folder","受信/Virtual"},{"origin",origin}};
     Obj items{{copy,item}};
-    Obj state{{"format",1},{"owner","Local"},{"version",run},{"seen",Obj{{"event",run}}},{"items",items},
+    const Obj state{{"format",1},{"owner","Local"},{"version",run},{"seen",Obj{{"event",run}}},{"items",items},
         {"undo",Obj{{"run",run},{"rules",second},{"before",Obj{{copy,QJsonValue::Null}}},{"after",items}}}};
     object(base/"state.json",state);
     auto before=tree(c.source);auto p=c.plan();
@@ -297,25 +351,33 @@ void history(){
     CHECK(inv.rules.at(k).size()==2);
     auto loc=std::make_shared<StorageLocator>(c.target,c.config);
     Account a(c.target/"Local",loc);
-    CHECK(a.writable()&&a.history().size()==3&&a.book(first)==older&&a.book(second)==newer);
-    CHECK(a.state()==state&&a.folders()["受信/Virtual"]==virtualId);
-    CHECK(!a.book()["autoIn"].toBool()&&!a.book()["autoOut"].toBool());
-    CHECK(a.book()["bindings"].toObject()["受信/Billing"]==stamp(a.account/"受信/Billing"));
+    CHECK(a.writable());
+    CHECK(a.history().size()==3);
+    CHECK(a.book(first)==older);
+    CHECK(a.book(second)==newer);
+    checkHistoryReads(c,a,older,newer);
+    CHECK(a.state()==state&&a.folders().value("受信/Virtual")==virtualId);
+    const auto current=a.book();
+    CHECK(current["autoIn"]==false&&current["autoOut"]==false);
+    CHECK(current["bindings"].toObject().value("受信/Billing")==stamp(a.account/"受信/Billing"));
     int errors=0;auto rows=a.rows({"受信",false},errors);
     CHECK(!errors&&rows.size()==2&&rows[1].id==origin&&rows[0].id!=origin);
     CHECK(a.rows({"受信/Virtual",false},errors).size()==1&&!errors);
-    auto prior=a.book()["version"].toString();
+    const auto prior=current["version"].toString();
     a.save(a.book(),first,a.confirmChange());
-    auto restored=a.book();
-    CHECK(restored["previous"]==prior&&restored["rules"]==older["rules"]&&!restored["autoIn"].toBool());
+    const auto restored=a.book();
+    CHECK(!restored["time"].toString().isEmpty());
+    CHECK(restored["previous"]==prior&&restored["rules"]==older.value("rules")&&restored["autoIn"]==false);
     const auto id=restored["version"].toString();
-    CHECK(registry::uuid4(id)&&id!=first&&id!=second&&id!=prior&&!restored["autoOut"].toBool());
-    CHECK(a.book(first)==older&&a.book(second)==newer&&restored["owner"]==older["owner"]);
-    CHECK(a.state()==state&&a.folders()["受信/Virtual"]==virtualId&&a.history().size()==4);
+    CHECK(registry::uuid4(id)&&id!=first&&id!=second&&id!=prior&&restored["autoOut"]==false);
+    CHECK(a.book(first)==older);
+    CHECK(a.book(second)==newer);
+    CHECK(restored["owner"]==older.value("owner"));
+    CHECK(a.state()==state&&a.folders().value("受信/Virtual")==virtualId&&a.history().size()==4);
     CHECK(Migration(restored,source,parsed).identical);
-    auto last=generation::inspect(generation_fixture::stream(a)).head();
-    CHECK(last["kind"]=="restore"&&last["restoredFrom"].toObject()["type"]=="importedRule");
-    CHECK(last["restoredFrom"].toObject()["ref"].toObject()==inv.rules.at(k).at(first));
+    const auto last=generation::inspect(generation_fixture::stream(a)).head();
+    CHECK(last["kind"]=="restore"&&last["restoredFrom"].toObject().value("type")=="importedRule");
+    CHECK(last["restoredFrom"].toObject().value("ref").toObject()==inv.rules.at(k).at(first));
     auto preserved=tree(c.target);
     auto archive=c.dir/"backup";m::backup(c.target,archive);
     CHECK(tree(c.target)==preserved&&!fs::exists(archive/"mail/installation.json"));
@@ -324,12 +386,14 @@ void history(){
     to.confirmBindings=p.confirmBindings;m::execute(to);
     CHECK(confirmations==2&&tree(c.target)==preserved);
     Account b(to.target/"Local",std::make_shared<StorageLocator>(to.target,to.config));
-    CHECK(b.writable()&&b.state()==state&&b.history().size()==5&&b.book(first)==older);
+    CHECK(b.writable()&&b.state()==state&&b.history().size()==5);
+    CHECK(b.book(first)==older);
+    CHECK(b.book(second)==newer);
     for(const auto& n:{"受信/file.txt","受信添付/file.bin","受信HTML/page.htm"}){
         CHECK(bytes(b.account/n)==bytes(local/n)&&!fs::equivalent(b.account/n,local/n));
     }
-    CHECK(b.undo(b.confirmUndo())==1&&b.state()["items"].toObject().isEmpty());
-    CHECK(!b.state().contains("undo")&&b.state()["seen"]==state["seen"]&&a.state()==state);
+    CHECK(b.undo(b.confirmUndo())==1&&b.state().value("items").toObject().isEmpty());
+    CHECK(!b.state().contains("undo")&&b.state().value("seen")==state["seen"]&&a.state()==state);
     CHECK(tree(c.source)==before&&mail::managed(c.source));
     CHECK(mail::readFolder({local,local/"受信"}).messages.size()==2);
     put(archive/"mail/extra","changed");
@@ -343,6 +407,7 @@ int main(int argc,char** argv){
         freshAndLegacy();failures();
         for(int n=1;n<=3;++n)for(bool reverse:{false,true})resumeMixed(n,reverse);
         std::cout<<"G1-07 fresh, read-only legacy, replacement, interruption and mixed 1..3 forward/reverse passed\n";
+        datedHistory();
         history();
         restore_sources::run();
         std::cout<<"G1-08 old marker, dual records, attachment, HTML, drafts, two imported rules, restore and undo passed\n";

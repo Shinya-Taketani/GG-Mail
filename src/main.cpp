@@ -778,15 +778,94 @@ public:
     }
     using Dialog=QPointer<QDialog>;
     struct UiDriver {
+        enum class View { Generic, History, Migration, Draft, Message, Attachment };
+        // 識別名は固定のものだけを記録する。画面文言や例外の what() は出力しない。
+        struct Screen {
+            const char* expected="-";
+            const char* type="none";
+            const char* name="none";
+            const char* parent="-";
+        };
+        struct Watch {
+            View view;
+            QPointer<QWidget> owner;
+            Dialog history;
+            bool waiting=false;
+
+            bool belongs(QWidget* w) const {
+                for(auto* p=w->parentWidget();p;p=p->parentWidget()){
+                    if(p==owner.data())return true;
+                    if(p->isWindow()&&!qobject_cast<QDialog*>(p))return false;
+                }
+                return false;
+            }
+            bool historyBody(QWidget* w) const {
+                return owner&&w&&w->metaObject()==&QDialog::staticMetaObject&&
+                    w->objectName()=="historyDialog"&&w->parentWidget()==owner.data()&&
+                    (!waiting||history.data()==w);
+            }
+            bool initialWait(QWidget* w,int seen) {
+                if(view!=View::History||seen!=0||!w||w->metaObject()!=&QDialog::staticMetaObject||
+                   w->objectName()!="historyInitialWait"||!w->property("ggWorkerWait").toBool()||
+                   w->windowModality()!=Qt::ApplicationModal||
+                   !historyBody(w->parentWidget()))return false;
+                // 初期照合は親の exec() より前。観測後は同じ親だけを受け付ける。
+                history=qobject_cast<QDialog*>(w->parentWidget());
+                waiting=true;
+                return true;
+            }
+            Screen describe(QWidget* w) const {
+                Screen s;
+                switch(view){
+                case View::History:s.expected="QDialog#historyDialog";break;
+                case View::Migration:s.expected="QDialog#empty";break;
+                case View::Draft:s.expected="QDialog#empty";break;
+                case View::Message:s.expected="QMessageBox#empty";break;
+                case View::Attachment:s.expected="QFileDialog";break;
+                case View::Generic:s.expected="QDialog";break;
+                }
+                if(!w)return s;
+                s.type=w->metaObject()->className();
+                const auto name=w->objectName();
+                s.name=name.isEmpty()?"empty":"other";
+                for(auto id:{"historyInitialWait","historyDialog","ruleManager","ruleEditor"})
+                    if(name==id)s.name=id;
+                if(view==View::History&&name=="historyInitialWait"){
+                    s.expected="QDialog#historyInitialWait";
+                    s.parent=historyBody(w->parentWidget())?"match":"mismatch";
+                }else s.parent=owner&&w->parentWidget()==owner.data()?"match":"mismatch";
+                return s;
+            }
+            // 失敗時にも作業中の画面、その親、他ウィンドウには触れない。
+            bool closable(Dialog d) const {
+                if(!d||!belongs(d)||!d->isVisible()||!d->isModal()||
+                   qobject_cast<QProgressDialog*>(d.data())||d->property("ggWorkerWait").toBool())return false;
+                for(auto* child:d->findChildren<QDialog*>())if(child->isVisible())return false;
+                return true;
+            }
+            Dialog cleanupTarget() const {
+                auto* modal=QApplication::activeModalWidget();
+                if(modal&&modal!=owner.data()&&modal->isVisible())return qobject_cast<QDialog*>(modal);
+                if(owner)for(auto* d:owner->findChildren<QDialog*>())if(closable(d))return d;
+                return {};
+            }
+        };
         QString language,scenario="startup";
         const char* stage="初期画面";
         const char* firstStage=nullptr;
+        Screen firstScreen;
+        std::source_location firstWhere;
         std::exception_ptr first;
         QTimer* current=nullptr;
 
         explicit UiDriver(const QString& code):language(code) {}
-        void record(const char* step) noexcept {
-            if(!first){first=std::current_exception();firstStage=step;}
+        void record(const char* step,const Screen* screen=nullptr,
+                    std::source_location where=std::source_location::current()) noexcept {
+            if(first)return;
+            first=std::current_exception();
+            firstStage=step;
+            firstWhere=where;
+            if(screen)firstScreen=*screen;
         }
         void checkFailure() const {
             if(first)std::rethrow_exception(first);
@@ -795,17 +874,19 @@ public:
             try{body();checkFailure();return true;}
             catch(...){record(stage);}
             std::cerr<<"UI failure lang="<<language.toStdString()<<" case="<<scenario.toStdString()
-                     <<" stage="<<firstStage<<" file=src/main.cpp";
+                     <<" stage="<<firstStage<<" expected-screen="<<firstScreen.expected
+                     <<" actual-screen="<<firstScreen.type<<"#"<<firstScreen.name
+                     <<" parent="<<firstScreen.parent<<" file=src/main.cpp:";
             try{checkFailure();}
             catch(const UiFailure& e){
-                std::cerr<<":"<<e.where.line()<<" expected="<<e.expected<<" reason="<<e.reason;
+                std::cerr<<e.where.line()<<" expected="<<e.expected<<" reason="<<e.reason;
             }catch(const fs::filesystem_error& e){
-                std::cerr<<" expected=合成ファイル操作の成功 reason="<<e.what();
+                std::cerr<<firstWhere.line()<<" expected=合成ファイル操作の成功 reason=fs-code-"<<e.code().value();
             }catch(const gg::registry::Error& e){
-                std::cerr<<" expected=対象操作の完了 reason=registry-code-"<<int(e.code);
-            }catch(const std::exception& e){
-                std::cerr<<" expected=試験段階の完了 reason="<<e.what();
-            }catch(...){std::cerr<<" expected=試験段階の完了 reason=不明な例外";}
+                std::cerr<<firstWhere.line()<<" expected=対象操作の完了 reason=registry-code-"<<int(e.code);
+            }catch(const std::exception&){
+                std::cerr<<firstWhere.line()<<" expected=試験段階の完了 reason=標準例外";
+            }catch(...){std::cerr<<firstWhere.line()<<" expected=試験段階の完了 reason=不明な例外";}
             std::cerr<<std::endl;
             return false;
         }
@@ -814,50 +895,58 @@ public:
         // 親の再入から同じ操作を繰り返さない。失敗後は対象ウィンドウ配下のみ閉じる。
         using Step=std::function<void(Dialog,int)>;
         void drive(QWidget* parent,const char* phase,const std::function<void()>& show,
-                   const Step& handle={},int count=1) {
+                   const Step& handle={},int count=1,View view=View::Generic) {
             checkFailure();
-            QPointer<QWidget> owner=parent;
+            Watch watch{view,parent,{}};
             QScopedValueRollback<const char*> context(stage,phase);
-            expect(owner&&owner->isVisible(),"操作対象の親画面");
+            expect(watch.owner&&watch.owner->isVisible(),"操作対象の親画面");
             QTimer timer;
             QScopedValueRollback<QTimer*> scope(current,&timer);
-            QDeadlineTimer deadline(5000);
+            const QDeadlineTimer deadline(5000);
             timer.setSingleShot(true);
             int seen=0;
             Dialog processing;
             const auto connection=QObject::connect(&timer,&QTimer::timeout,&timer,[&]() noexcept {
-                Dialog active;
+                Screen screen;
                 try{
                     timer.start(5);
-                    if(current!=&timer)return;
                     auto* modal=QApplication::activeModalWidget();
-                    if(!modal||modal==owner.data()||!modal->isVisible()){
-                        if(!first&&!deadline.hasExpired())return;
-                        // activeModalWidget() が得られない場合も親画面そのものは閉じない。
-                        if(owner)for(auto* candidate:owner->findChildren<QDialog*>())
-                            if(candidate->isVisible()&&candidate->isModal()&&!qobject_cast<QProgressDialog*>(candidate))active=candidate;
-                        expect(false,"操作対象のモーダル画面","期限超過または画面消失");
-                    }
-                    if(qobject_cast<QProgressDialog*>(modal))return; // ワーカーの終了は移行処理側で待つ
-                    QWidget* ancestor=modal->parentWidget();
-                    while(ancestor&&ancestor!=owner.data())ancestor=ancestor->parentWidget();
-                    expect(ancestor!=nullptr,"対象画面の子ダイアログ","別のウィンドウ");
-                    active=qobject_cast<QDialog*>(modal);
-                    expect(bool(active),"対象のダイアログ","想定外の画面");
+                    screen=watch.describe(modal);
+                    if(!first)expect(!deadline.hasExpired(),"画面操作の完了","期限超過");
+                    if(current!=&timer)return;
                     if(!first){
-                        expect(!deadline.hasExpired(),"画面操作の完了","期限超過");
+                        expect(bool(watch.owner),"操作対象の親画面","親画面消滅");
+                        if(!modal||modal==watch.owner.data()||!modal->isVisible())return;
+                        expect(watch.belongs(modal),"対象画面の子ダイアログ","別のウィンドウ");
+                        if(watch.initialWait(modal,seen))return;
+                        expect(!modal->property("ggWorkerWait").toBool()&&modal->objectName()!="historyInitialWait",
+                               "履歴の初期照合のみ","待機画面の段階・種別・識別名・親が不一致");
+                        if(view!=View::Generic)expect(modal->parentWidget()==watch.owner.data(),"直接の親画面","親が不一致");
+                        if(qobject_cast<QProgressDialog*>(modal)){
+                            expect(view==View::Migration&&seen==0&&modal->windowModality()==Qt::ApplicationModal,
+                                   "移行開始時の進捗画面","想定外の進捗画面");
+                            return;
+                        }
+                        Dialog active=qobject_cast<QDialog*>(modal);
+                        expect(bool(active),"対象のダイアログ","想定外の画面");
                         if(active==processing)return;
                         expect(!processing&&handle&&seen<count,"予定した画面のみ","想定外のダイアログ");
+                        if(view==View::History)expect(watch.historyBody(modal),"履歴本体の種別・識別名・実体","想定外の画面");
                         QScopedValueRollback<Dialog> guard(processing,active);
                         handle(active,seen++);
                         checkFailure();
                         expect(!active||!active->isVisible(),"操作した画面が閉じる","操作後も表示中");
                         return;
                     }
-                }catch(...){record(stage);}
-                try{if(active&&active->isVisible())active->reject();}
+                }catch(...){record(current==&timer?stage:phase,&screen);}
+                if(current!=&timer)return;
+                Dialog active;
+                try{
+                    active=watch.cleanupTarget();
+                    if(watch.closable(active))active->reject();
+                }
                 catch(...){std::fputs("UI dialog rejection failed\n",stderr);}
-                try{if(active&&active->isVisible())active->QDialog::done(QDialog::Rejected);}
+                try{if(watch.closable(active))active->QDialog::done(QDialog::Rejected);}
                 catch(...){std::fputs("UI dialog completion failed\n",stderr);}
             });
             expect(bool(connection),"監視接続");
@@ -868,7 +957,10 @@ public:
                 checkFailure();
                 expect(!deadline.hasExpired(),"画面操作の完了","期限超過");
                 expect(seen==(handle?count:0),"予定した全画面を確認","未到達");
-            }catch(...){record(stage);}
+            }catch(...){
+                auto screen=watch.describe(nullptr);
+                record(stage,&screen);
+            }
             timer.stop();
             QObject::disconnect(connection);
             checkFailure();
@@ -904,11 +996,20 @@ public:
     }
     static void message(Dialog dialog,const QString& title,const QString& text,bool question=false) {
         auto* box=qobject_cast<QMessageBox*>(dialog.data());
-        expect(box&&box->windowTitle()==title&&box->text()==text,"通知の種別・表題・本文","想定外の画面");
+        expect(box&&box->isVisible()&&box==QApplication::activeModalWidget(),"通知画面","想定外の画面");
+        expect(box->windowTitle()==title,"通知の表題","表題不一致");
+        expect(box->text()==text,"通知の本文","本文不一致");
+        expect(box->icon()==(question?QMessageBox::Question:QMessageBox::Warning),
+               question?"Question":"Warning","通知種別不一致");
         const auto choice=question?QMessageBox::Yes:QMessageBox::Ok;
-        expect(box->icon()==(question?QMessageBox::Question:QMessageBox::Warning)&&
-               box->standardButtons()==(question?(QMessageBox::Yes|QMessageBox::Cancel):QMessageBox::StandardButtons(QMessageBox::Ok)),
-               "確認はYes/Cancel、警告はOk");
+        const auto buttons=question?QMessageBox::Yes|QMessageBox::Cancel:QMessageBox::StandardButtons(QMessageBox::Ok);
+        expect(box->standardButtons()==buttons&&box->buttons().size()==(question?2:1),
+               question?"Yes/Cancel":"Ok","ボタン構成不一致");
+        if(question){
+            auto* cancel=box->button(QMessageBox::Cancel);
+            expect(cancel&&cancel->isVisible()&&cancel->isEnabled(),"Cancel操作可能","取消ボタンなしまたは操作不可");
+            expect(box->defaultButton()==cancel&&box->defaultButton()->isDefault(),"既定Cancel","既定ボタン不一致");
+        }
         click(box->button(choice),question?"Yes":"Ok");
     }
     static QString changedWarning() {return tr("保存先が変更された可能性があります。入力内容を保持しています。「保存先を再確認」で現在の対象を確認してから保存してください。");}
@@ -920,10 +1021,10 @@ public:
             expect(compose&&compose->isEnabled(),"草稿操作可能");
             compose->trigger();
         },[&](Dialog dialog,int){
-            expect(dialog->windowTitle()==tr("新規草稿")&&dialog->metaObject()==&QDialog::staticMetaObject,
-                   "新規草稿ダイアログ","想定外の画面");
+            expect(dialog->metaObject()==&QDialog::staticMetaObject,"新規草稿ダイアログ","想定外の画面");
+            expect(dialog->windowTitle()==tr("新規草稿"),"新規草稿の表題","表題不一致");
             body(dialog);
-        });
+        },1,UiDriver::View::Draft);
     }
     static void finishDraft(Dialog dialog,const char* button) {
         const bool cancel=std::string_view(button)=="draftCancel";
@@ -934,18 +1035,22 @@ public:
     static void draftWarning(UiDriver& driver,Dialog dialog,const QString& text,const char* action="draftSave") {
         driver.drive(dialog,action,[&]{click(child<QPushButton>(dialog,action),action);},[&](Dialog box,int){
             message(box,std::string_view(action)=="draftConfirmResult"?tr("保存結果を確認"):tr("保存できません"),text);
-        });
+        },1,UiDriver::View::Message);
     }
-    void reconfirmDraft(UiDriver& driver,Dialog dialog,bool allowed) {
-        if(!allowed){
-            draftWarning(driver,dialog,tr("保存先を確認できません。入力内容を保持しています。対象を復旧してから再確認してください。"),"draftReconfirm");
-            return;
-        }
-        driver.drive(dialog,"保存先再確認",[&]{click(child<QPushButton>(dialog,"draftReconfirm"),"draftReconfirm");},
-            [&](Dialog box,int){
-                message(box,tr("保存先を再確認"),
-                        tr("現在の「%1 / 草稿」を保存先として確認しますか？ 入力内容を保持して、本人の保存操作を待ちます。").arg(accountLabel(root/"Local")),true);
-            });
+    enum class Reconfirmation { Refused, Same, Changed };
+    static void reconfirmDraft(UiDriver& driver,Dialog dialog,Reconfirmation expected) {
+        // 合成 Local の事前条件で固定する。ここでは候補を列挙・解決しない。
+        const bool refused=expected==Reconfirmation::Refused;
+        const bool changed=expected==Reconfirmation::Changed;
+        const char* phase=refused?"再確認拒否":changed?"変更後の再承認":"同一対象の通常確認";
+        const auto title=refused?tr("保存できません"):tr("保存先を再確認");
+        const auto text=refused?
+            tr("保存先を確認できません。入力内容を保持しています。対象を復旧してから再確認してください。"):
+            changed?
+            tr("保存先の実体が変更されています。現在の「%1 / 草稿」を新しい保存先として確認しますか？ 入力内容を保持して、本人の保存操作を待ちます。").arg(tr("ローカル")):
+            tr("現在の「%1 / 草稿」を保存先として確認しますか？ 入力内容を保持して、本人の保存操作を待ちます。").arg(tr("ローカル"));
+        driver.drive(dialog,phase,[&]{click(child<QPushButton>(dialog,"draftReconfirm"),"draftReconfirm");},
+            [&](Dialog box,int){message(box,title,text,!refused);},1,UiDriver::View::Message);
     }
     struct DraftFields {
         QString subject,body;
@@ -966,7 +1071,7 @@ public:
                         auto* box=chooser->findChild<QDialogButtonBox*>();
                         expect(box!=nullptr,"添付ファイル選択ボタン");
                         click(box->button(QDialogButtonBox::Open),"添付ファイルを開く");
-                    });
+                    },1,UiDriver::View::Attachment);
             }
             verify(dialog);
         }
@@ -975,7 +1080,8 @@ public:
                    child<QLineEdit>(dialog,"draftTo")->text()==(invalid?"badaddress":"recipient@example.invalid")&&
                    child<QLineEdit>(dialog,"draftSubject")->text()==subject&&
                    child<QPlainTextEdit>(dialog,"draftBody")->toPlainText()==body&&
-                   (attachment.empty()||child<QPushButton>(dialog,"draftAttachment")->text().contains("synthetic-attachment.txt")),
+                   (attachment.empty()||child<QPushButton>(dialog,"draftAttachment")->text()==
+                       tr("添付を外す  %1").arg(display(attachment.filename()))),
                    "差出人・宛先・件名・本文・添付の保持");
         }
         void controls(Dialog dialog,bool save,bool frozen) const {
@@ -1041,6 +1147,24 @@ public:
             }
             expect(detected&&probe.first&&!probe.current&&!dialog.isVisible()&&dialog.result()==QDialog::Rejected,
                    "異常を検出、最初の失敗を保持、クリックせず対象を閉じる");
+        }
+        for(bool wrongDefault:{false,true}){
+            driver.scenario=wrongDefault?"driver-default":"driver-text";
+            UiDriver probe(driver.language);
+            const auto title=tr("保存先を再確認");
+            QMessageBox box(QMessageBox::Question,title,wrongDefault?"synthetic":"synthetic extra",
+                            QMessageBox::Yes|QMessageBox::Cancel,this);
+            box.setDefaultButton(wrongDefault?QMessageBox::Yes:QMessageBox::Cancel);
+            bool detected=false;
+            try{
+                probe.drive(this,"再確認の異常対照",[&]{box.exec();},[&](Dialog active,int){
+                    message(active,title,"synthetic",true);
+                },1,UiDriver::View::Message);
+            }catch(const UiFailure& error){
+                detected=std::string_view(error.reason)==(wrongDefault?"既定ボタン不一致":"本文不一致");
+            }
+            expect(detected&&probe.first&&!probe.current&&!box.isVisible()&&
+                   box.clickedButton()!=box.button(QMessageBox::Yes),"本文や既定ボタンが異なるときは承認しない");
         }
     }
     bool selectByInput(const fs::path& path,bool keyboard=false,bool allowEmpty=false) {
@@ -1176,19 +1300,26 @@ public:
         auto restore=[&]{fs::remove_all(root/"Local");fs::rename(held,root/"Local");};
         for(bool doSave:{false,true}){
             driver.scenario=doSave?"exchange-save":"exchange-cancel";
+            driver.stage="交換前の未登録Local";
+            expect(demo&&selectedReference&&selectedReference->storage.account==root/"Local"&&
+                   selectedReference->storage.legacyName=="Local"&&!selectedReference->storage.registered&&
+                   selectedReference->storage.accountId.isEmpty()&&!selectedReference->storage.token.isEmpty()&&
+                   selectedReference->legacyIdentity&&selectedReference->baseIdentity&&selectedReference->draftIdentity,
+                   "未登録Localの候補・付随領域・草稿の実体あり");
             driveDraft(driver,[&](Dialog d){
                 fields.fill(driver,d);
                 driver.stage="Local交換";
                 replaceLocal(root,held);
                 draftWarning(driver,d,changedWarning());
                 fields.controls(d,false,false);
-                reconfirmDraft(driver,d,false);
+                reconfirmDraft(driver,d,Reconfirmation::Refused);
                 fields.controls(d,false,false);
                 expect(mail::children(root/"Local/草稿",false).empty(),"交換先へ未保存");
                 driver.stage="元のLocalへ復旧";
                 fs::rename(root/"Local",root.parent_path()/"displaced");
                 fs::rename(held,root/"Local");
-                reconfirmDraft(driver,d,true);
+                // 交換中の再確認で旧候補は失効済み。元の実体に戻しても新候補。
+                reconfirmDraft(driver,d,Reconfirmation::Changed);
                 fields.controls(d,true,false);
                 expect(mail::children(root/"Local/草稿",false).size()==1&&
                        mail::children(root.parent_path()/"displaced/草稿",false).empty(),"再確認のみで追加なし");
@@ -1196,12 +1327,14 @@ public:
             });
             driver.stage="保存数・入力内容";
             expect(mail::children(root/"Local/草稿",false).size()==(doSave?2u:1u),"保存時のみ1通追加");
+            expect(mail::children(root.parent_path()/"displaced/草稿",false).empty(),"取消・保存後も交換先へ未保存");
             if(doSave){
                 int saved=0;
                 for(auto path:mail::children(root/"Local/草稿",false)){
                     const auto msg=mail::readDraft(path);
                     saved+=msg.from=="sender@example.invalid"&&msg.to=="recipient@example.invalid"&&
-                        msg.subject=="Retained synthetic input"&&msg.body=="Keep all input"&&msg.attachments.size()==1;
+                        msg.subject=="Retained synthetic input"&&msg.body=="Keep all input"&&
+                        msg.attachments.size()==1&&msg.attachments.front()==attachment.filename();
                 }
                 expect(saved==1,"5項目が一致する保存は1回のみ");
             }
@@ -1209,6 +1342,7 @@ public:
             fs::rename(root/"Local",held);
             fs::rename(root.parent_path()/"displaced",root/"Local");
             for(bool key:{false,false,true,true,false,true}){pressReload(key);expect(blockedActions(driver),"交換先拒否");}
+            expect(mail::children(root/"Local/草稿",false).empty(),"再読込後も交換先へ未保存");
             restore();for(bool key:{true,false}){pressReload(key);expect(blockedActions(driver),"復旧直後は再選択待ち");}
             fs::rename(root/"Local",held);pressReload(false);pressReload(true);
             expect(directories.empty()&&ui.folders->topLevelItemCount()==0&&blockedActions(driver),"空一覧は選択なし");
@@ -1465,7 +1599,7 @@ public:
                 expect(failed&&!emls(probe->root),"初回注入・追加なし");
                 if(cancel){finishDraft(d,"draftCancel");return;}
                 if(std::string_view(action)=="exchange")replaceLocal(probe->root,probe->root.parent_path()/"original-local");
-                probe->reconfirmDraft(driver,d,retry);
+                reconfirmDraft(driver,d,retry?Reconfirmation::Same:Reconfirmation::Refused);
                 fields.controls(d,retry,false);
                 expect(resync==continued&&!emls(probe->root),"再同期失敗の到達・再確認のみで追加なし");
                 finishDraft(d,retry?"draftSave":"draftCancel");
@@ -1502,7 +1636,7 @@ public:
                 fields.controls(d,false,!precommit);
                 if(precommit){
                     expect(!emls(probe->root),"公開前は未保存");
-                    probe->reconfirmDraft(driver,d,true);
+                    reconfirmDraft(driver,d,Reconfirmation::Same);
                     fields.controls(d,true,false);
                     expect(!emls(probe->root),"再確認だけでは未保存");
                     probe->operationCheckpoint={};
@@ -1687,6 +1821,33 @@ public:
         UiDriver driver(code);
         driver.scenario="history";
         return driver.run([&]{
+            driver.stage="履歴画面の識別対照";
+            {
+                QDialog body(this),other(this);
+                body.setObjectName("historyDialog");
+                other.setObjectName("historyDialog");
+                QDialog wait(&body),wrongParent(this);
+                QMessageBox wrongClass(&body);
+                for(auto* d:{&wait,&wrongParent,static_cast<QDialog*>(&wrongClass)}){
+                    d->setObjectName("historyInitialWait");
+                    d->setProperty("ggWorkerWait",true);
+                    d->setWindowModality(Qt::ApplicationModal);
+                }
+                UiDriver::Watch watch{UiDriver::View::History,this,{}};
+                UiDriver::Watch foreign{UiDriver::View::History,&other,{}};
+                UiDriver::Watch draft{UiDriver::View::Draft,this,{}};
+                expect(watch.historyBody(&body)&&!watch.historyBody(&wait),"待機未観測でも本体を識別");
+                expect(!watch.initialWait(&wrongParent,0)&&!watch.initialWait(&wrongClass,0)&&
+                       !foreign.initialWait(&wait,0)&&!draft.initialWait(&wait,0)&&!watch.initialWait(&wait,1),
+                       "親・種別・対象ウィンドウ・操作・段階の異なる画面を除外");
+                expect(watch.initialWait(&wait,0)&&watch.initialWait(&wait,0)&&
+                       watch.historyBody(&body)&&!watch.historyBody(&other),"待機の反復と同じ履歴本体");
+                wait.setProperty("ggWorkerWait",false);
+                expect(!watch.initialWait(&wait,0),"同名の通常画面を除外");
+                wait.setProperty("ggWorkerWait",true);
+                wait.setObjectName("unrelated");
+                expect(!watch.initialWait(&wait,0),"別の待機画面を除外");
+            }
             driver.drive(this,"履歴画面",[&]{
                 auto* history=findChild<QAction*>("storageHistory");
                 expect(history&&history->isEnabled(),"保存先と履歴の操作");
@@ -1694,11 +1855,13 @@ public:
             },[&](Dialog dialog,int){
                 expect(dialog->objectName()=="historyDialog","履歴画面");
                 auto table=child<QTableWidget>(dialog,"historyTable");
-                expect(table->rowCount()>0&&table->selectedItems().empty(),"履歴あり・未選択");
+                expect(table->rowCount()>0,"履歴あり");
+                expect(table->selectedItems().empty(),"履歴未選択");
                 QKeyEvent key(QEvent::KeyPress,Qt::Key_Escape,Qt::NoModifier);
                 QApplication::sendEvent(dialog,&key);
-            });
-            expect(compose->isEnabled(),"履歴を閉じた後に草稿操作可能");
+                expect(dialog&&!dialog->isVisible()&&dialog->result()==QDialog::Rejected,"Escで履歴画面を終了");
+            },1,UiDriver::View::History);
+            expect(compose&&compose->isEnabled(),"履歴を閉じた後に草稿操作可能");
             checkDraftTarget(driver);
         });
     }
@@ -1738,7 +1901,7 @@ public:
                     auto* box=dialog->findChild<QDialogButtonBox*>();
                     expect(box!=nullptr,"移行画面のボタン");
                     click(box->button(QDialogButtonBox::Cancel),"移行取消");
-                });
+                },1,UiDriver::View::Migration);
             return true;
         };
         auto cancelDraft=[&]{

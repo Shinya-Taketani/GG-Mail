@@ -481,11 +481,13 @@ Snapshot commit(const Stream& s,const Snapshot& expected,Change change){
         return result;
     }catch(...){throw Error(Code::Uncertain);}
 }
-Result verify(const Stream& s,const QString& id,bool complete,bool abort,const std::function<void()>& validate){
+Result verify(const Stream& s,const QString& id,bool complete,bool abort,const std::function<void()>& validate,
+              const std::function<void(const Snapshot&)>& validateHistory){
     require(!(complete&&abort));
     auto name=filename(id);
     Dirs d(s);
     auto snap=scan(s,d,complete||abort);
+    if(validateHistory)validateHistory(snap);
     if(snap.heads.size()>1)return Result::Conflict;
     const bool pending=snap.pending.contains(id),unknown=snap.uncertain.contains(id);
     if(!pending&&!unknown){
@@ -527,6 +529,6 @@ Result verify(const Stream& s,const QString& id,bool complete,bool abort,const s
         require(now.refs==snap.refs&&now.heads==snap.heads,Code::Conflict);
     };
     confirm(s,d,base,intent.ref,abort?Object{}:snap.refs.value(id),{},check);
-    return verify(s,id);
+    return verify(s,id,false,false,{},validateHistory);
 }
 }

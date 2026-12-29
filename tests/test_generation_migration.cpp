@@ -4,6 +4,7 @@
 #include "migration.hpp"
 #include <QJsonDocument>
 #include <iostream>
+#include <source_location>
 
 // Arm once, after ready is linked. Match only its pinned directory, so the
 // file sync and the terminal's ready sync still run through the kernel.
@@ -27,7 +28,7 @@ namespace m=migration2;
 using registry::Code;
 using registry::Error;
 using registry::StorageLocator;
-#define CHECK(expr) do{if(!(expr))throw std::runtime_error("migration check failed at line "+std::to_string(__LINE__));}while(false)
+#define CHECK(expr) do{if(!(expr))throw std::runtime_error(__FILE__ ":"+std::to_string(__LINE__)+" "+__func__+": " #expr);}while(false)
 const fs::path profile=".ggmail/profiles/default";
 const auto k=registry::catalog::key("Local");
 const std::string record="\f! r:1 t:1\r\nX-TuruKame-Charset: UTF-8\r\nSubject: New\r\nFrom: a@example.invalid\r\n"
@@ -48,9 +49,14 @@ void put(const fs::path& file,const std::string& body){
     CHECK(::write(fd.value,body.data(),body.size())==ssize_t(body.size()));
 }
 void object(const fs::path& file,const Obj& data){put(file,QJsonDocument(data).toJson(QJsonDocument::Compact).toStdString());}
-template<class F> bool refused(Code expected,F&& fn){
+template<class F> bool refused(Code expected,F&& fn,
+                              std::source_location where=std::source_location::current()){
     try{fn();}catch(const Error& error){
-        if(error.code!=expected)throw;
+        if(error.code!=expected){
+            std::cerr<<where.file_name()<<':'<<where.line()<<' '<<where.function_name()
+                     <<" expected="<<int(expected)<<" actual="<<int(error.code)<<'\n';
+            throw;
+        }
         return true;
     }
     return false;
@@ -63,7 +69,75 @@ void interrupt(const m::Plan& p,std::string_view stage){
     CHECK(reached&&!fs::exists(p.target/profile/"ready.json"));
 }
 
-void freshAndLegacy(){
+void unapprovedDevice(){
+    // Local と meta は正常なまま、端末設定だけを変える。
+    generation_fixture::Fixture f;
+    auto owner=f.locator();
+    const auto saved=owner->registerMailbox(generation_fixture::local(*owner).token,1);
+    CHECK(saved.registered&&saved.writable&&owner->view().revision==2);
+    CHECK(Account(saved.account,owner).writable());
+    const auto shared=tree(f.root),originalDevice=tree(f.config);
+    const auto foreign=f.parent/"foreign";
+    registry::prepareDevice(foreign);
+    auto other=std::make_shared<StorageLocator>(f.root,foreign);
+    CHECK(other->installationId()!=owner->installationId());
+    const auto before=tree(f.parent);
+    const auto blocked=generation_fixture::local(*other);
+    CHECK(blocked.accountId==saved.accountId&&blocked.needsReview&&!blocked.writable);
+    CHECK(refused(Code::Permission,[&]{other->validateWrite(saved,false);}));
+    CHECK(refused(Code::Permission,[&]{other->registerMailbox(saved.accountId,2);}));
+    CHECK(tree(f.parent)==before);
+
+    const auto approval=other->confirmMailbox(saved.accountId,2);
+    CHECK(tree(f.parent)==before);
+    const auto approved=other->registerMailbox(approval);
+    CHECK(approved.writable&&approved.accountId==saved.accountId&&approved.profileId==saved.profileId);
+    CHECK(other->view().revision==2&&Account(saved.account,other).writable());
+    CHECK(tree(f.root)==shared&&tree(f.config)==originalDevice);
+}
+void missingMeta(){
+    generation_fixture::Fixture f;
+    auto locator=f.locator();
+    const auto saved=locator->registerMailbox(generation_fixture::local(*locator).token,1);
+    CHECK(saved.registered&&saved.writable&&locator->view().revision==2);
+    Account selected(saved.account,locator);
+    selected.createFolder("受信/Before");
+    CHECK(selected.writable()&&selected.folders().contains("受信/Before"));
+    const auto device=locator->installationId();
+    const auto localId=registry::catalog::identity(saved.account);
+    const auto evidence=locator->validateWrite(saved,false);
+    const auto meta=saved.base/"meta",detached=f.parent/"detached";
+    const auto original=tree(f.parent),records=tree(meta);
+    CHECK(!records.empty()&&evidence.contains("legacy"));
+
+    fs::rename(meta,detached);
+    const auto missing=tree(f.parent);
+    // 台帳と端末の照合は通り、同じ Local の起点記録を開く段階で拒否される。
+    registry::catalog::Session probe(f.root,f.config);
+    probe.readDevice();
+    CHECK(probe.installation==device&&probe.profile==saved.profileId&&probe.origins.contains(k));
+    CHECK(registry::catalog::identity(saved.account)==localId&&probe.stream("box/"+k).path==meta);
+    const auto origin=probe.origins.at(k)["id"].toString();
+    CHECK(!fs::exists(meta)&&fs::is_regular_file(detached/"commits"/(origin.toStdString()+".json")));
+    CHECK(refused(Code::Permission,[&]{probe.evidence(saved);}));
+    CHECK(refused(Code::Permission,[&]{locator->validateWrite(saved,false);}));
+    CHECK(refused(Code::Permission,[&]{locator->confirmMailbox(saved.accountId,2);}));
+    const auto blocked=generation_fixture::local(*locator);
+    CHECK(blocked.accountId==saved.accountId&&blocked.needsReview&&!blocked.writable);
+    CHECK(refused(Code::Reconfirm,[&]{selected.createFolder("受信/Blocked");}));
+    CHECK(!fs::exists(meta)&&tree(detached)==records&&tree(f.parent)==missing);
+
+    fs::rename(detached,meta);
+    CHECK(tree(f.parent)==original);
+    const auto restored=locator->registerMailbox(locator->confirmMailbox(saved.accountId,2));
+    CHECK(restored.writable&&restored.accountId==saved.accountId&&locator->validateWrite(restored,false)==evidence);
+    CHECK(tree(f.parent)==original);
+    Account reopened(restored.account,locator);
+    CHECK(reopened.folders().contains("受信/Before")&&!reopened.folders().contains("受信/Blocked"));
+    reopened.createFolder("受信/After");
+    CHECK(Account(saved.account,locator).folders().contains("受信/After"));
+}
+void localExchange(){
     Case c;
     const auto old=tree(c.source);
     {
@@ -77,8 +151,8 @@ void freshAndLegacy(){
     CHECK(m::detect(c.target)==m::Format::Ready&&!fs::exists(c.target/".mailfiles-v1"));
     CHECK(mail::children(c.target/"Local",true).size()==5);
     const auto inventory=m::inventory(c.target);CHECK(inventory.origins.size()==1&&inventory.origins.contains(k));
-    StorageLocator locator(c.target,c.config);
-    auto local=generation_fixture::local(locator);
+    auto locator=std::make_shared<StorageLocator>(c.target,c.config);
+    auto local=generation_fixture::local(*locator);
     CHECK(!local.registered&&local.writable&&local.accountId.isEmpty()&&local.base.filename()==k.toStdString());
     auto before=tree(c.target);mail::initialize(c.target);
     CHECK(!mail::managed(c.target));
@@ -88,14 +162,25 @@ void freshAndLegacy(){
     catch(const std::runtime_error& e){blocked=std::string_view(e.what())=="Invalid mail directory";}
     CHECK(blocked);
     CHECK(tree(c.target)==before&&tree(c.source)==old);
-    fs::rename(c.target/"Local",c.dir/"detached");mail::makeFolder(c.target/"Local");
-    const auto exchanged=tree(c.target);
-    CHECK(!generation_fixture::local(locator).writable&&tree(c.target)==exchanged);
-    auto foreign=c.dir/"foreign";registry::prepareDevice(foreign);
-    fs::rename(local.base/"meta",c.dir/"missing");
-    const auto missing=tree(c.target);
-    StorageLocator other(c.target,foreign);
-    CHECK(!generation_fixture::local(other).writable&&tree(c.target)==missing);
+
+    // 未登録の Local を同じ構成の別実体に交換する。端末と meta は変更しない。
+    Account selected(local.account,locator);
+    CHECK(selected.writable()&&locator->validateWrite(local,false).contains("legacy"));
+    const auto detached=c.dir/"detached";
+    fs::rename(local.account,detached);
+    fs::copy(detached,local.account,fs::copy_options::recursive);
+    CHECK(registry::catalog::identity(local.account)!=registry::catalog::identity(detached));
+    const auto exchanged=tree(c.dir);
+    const auto replacement=generation_fixture::local(*locator);
+    CHECK(replacement.needsReview&&!replacement.writable);
+    CHECK(refused(Code::Reconfirm,[&]{locator->validateWrite(local,false);}));
+    CHECK(refused(Code::Reconfirm,[&]{selected.createFolder("受信/Blocked");}));
+    CHECK(tree(c.dir)==exchanged);
+}
+void freshAndLegacy(){
+    localExchange();
+    unapprovedDevice();
+    missingMeta();
 }
 void resumeMixed(int count,bool reverse){
     Case c;Arr boxes;const auto oldP=uuid();QStringList ids;
@@ -250,6 +335,7 @@ void history(){
     put(archive/"mail/extra","changed");
     CHECK(refused(Code::Invalid,[&]{m::plan(archive,c.dir/"bad",c.config);}));
 }
+#include "restore_source_cases.hpp"
 }
 int main(int argc,char** argv){
     QCoreApplication app(argc,argv);
@@ -258,6 +344,7 @@ int main(int argc,char** argv){
         for(int n=1;n<=3;++n)for(bool reverse:{false,true})resumeMixed(n,reverse);
         std::cout<<"G1-07 fresh, read-only legacy, replacement, interruption and mixed 1..3 forward/reverse passed\n";
         history();
+        restore_sources::run();
         std::cout<<"G1-08 old marker, dual records, attachment, HTML, drafts, two imported rules, restore and undo passed\n";
     }catch(const Error& e){std::cerr<<"migration registry code "<<int(e.code)<<'\n';return 1;}
     catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 2;}

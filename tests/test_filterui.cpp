@@ -21,6 +21,7 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <source_location>
 #include <stdexcept>
 #include <string_view>
 
@@ -32,50 +33,60 @@ struct Failure {int line;const char* condition;};
 QDeadlineTimer deadline;
 
 using Step = std::function<void(QDialog*)>;
-template<class Fn> void drive(std::initializer_list<Step> sequence, Fn operation) {
+template<class Fn> void drive(std::initializer_list<Step> sequence, Fn operation,
+                             std::source_location where=std::source_location::current()) {
+    CHECK(!QApplication::activeModalWidget());
     std::deque<Step> steps(sequence);
     std::exception_ptr failure;
     QPointer<QDialog> previous;
     QTimer poll;
     poll.setSingleShot(true);
     const auto connection=QObject::connect(&poll,&QTimer::timeout,&poll,[&]() noexcept {
+        QPointer<QDialog> active;
         try {
             // A click can open another modal loop. Schedule its driver before
             // clicking, and never dereference a dialog after dispatching it.
             poll.start(5);
-            if(!failure)CHECK(!deadline.hasExpired());
-            auto *d=qobject_cast<QDialog*>(QApplication::activeModalWidget());
-            if(!d||!d->isVisible()||qobject_cast<QProgressDialog*>(d))return;
-            if(failure){
-                QPointer<QDialog> active=d;
-                active->reject();
-                if(active&&active->isVisible())active->QDialog::done(QDialog::Rejected);
+            auto *modal=QApplication::activeModalWidget();
+            active=qobject_cast<QDialog*>(modal);
+            if(!failure){
+                CHECK(poll.isActive()&&!deadline.hasExpired());
+                CHECK(!modal||active);
+                if(!active||!active->isVisible()||qobject_cast<QProgressDialog*>(modal)||active==previous)return;
+                CHECK(!steps.empty());
+                previous=active;
+                auto step=std::move(steps.front());
+                steps.pop_front();
+                step(active.data());
                 return;
             }
-            if(d==previous)return;
-            CHECK(!steps.empty());
-            previous=d;
-            auto step=std::move(steps.front());
-            steps.pop_front();
-            step(d);
         }catch(...){
-            // Subsequent ticks only unwind dialogs, innermost first.
             if(!failure)failure=std::current_exception();
         }
+        // 試験開始時にはモーダル画面なし。内側から閉じ、進捗画面は run() に任せる。
+        if(!active||active.data()!=QApplication::activeModalWidget()||qobject_cast<QProgressDialog*>(active.data()))return;
+        try{if(active->isVisible())active->reject();}
+        catch(...){std::fputs("dialog rejection failed\n",stderr);}
+        try{if(active&&active->isVisible())active->QDialog::done(QDialog::Rejected);}
+        catch(...){std::fputs("dialog completion failed\n",stderr);}
     });
     CHECK(connection);
     poll.start(0);CHECK(poll.isActive());
     try{operation();}catch(...){if(!failure)failure=std::current_exception();}
     poll.stop();QObject::disconnect(connection);
+    if(failure||deadline.hasExpired()||!steps.empty())
+        std::fprintf(stderr,"lang=ja case=%s:%u step=%zu/%zu\n",where.file_name(),unsigned(where.line()),
+                     sequence.size()-steps.size(),sequence.size());
     if(failure)std::rethrow_exception(failure);
     CHECK(!deadline.hasExpired());
     CHECK(steps.empty());
 }
 
 template<class T> T* get(QWidget* parent,const char* name) {
+    CHECK(parent&&parent==QApplication::activeModalWidget());
     auto *obj=parent->findChild<T*>(name);
     if(!obj||!obj->isVisible()) std::fprintf(stderr,"missing %s in %s\n",name,parent->windowTitle().toUtf8().data());
-    CHECK(obj && obj->isVisible());
+    CHECK(obj&&obj->window()==parent&&obj->isVisible());
     return obj;
 }
 void click(QWidget* d,const char* name) {
@@ -83,23 +94,50 @@ void click(QWidget* d,const char* name) {
     CHECK(button->isEnabled());
     button->click();
 }
-Step answer(QMessageBox::StandardButton choice) {
-    return [choice](QDialog *d) {
+void standardButton(QDialog* dialog,QDialogButtonBox::StandardButton choice){
+    CHECK(dialog&&dialog==QApplication::activeModalWidget());
+    auto* buttons=dialog->findChild<QDialogButtonBox*>();
+    CHECK(buttons&&buttons->window()==dialog);
+    auto* button=buttons->button(choice);
+    CHECK(button&&button->isEnabled()&&button->isVisible());
+    button->click();
+}
+constexpr auto restorePrompt="自動実行をオフにして復元します。適用済みのメールは移動しません。続けますか？";
+constexpr auto savePrompt="Local に設定を保存しますか？ 保留中のルールは実行されません。";
+constexpr auto savedNotice="保存しました。必要に応じて「ルール管理」で自動実行を有効にしてください。";
+constexpr auto applyPrompt="1 通のローカル状態を変更します。直前の取り消し履歴は置き換わります。続けますか？";
+Step answer(QMessageBox::StandardButton choice,QString expected,std::function<void()> beforeClick={}) {
+    return [choice,expected,beforeClick](QDialog *d) {
         auto *box=qobject_cast<QMessageBox*>(d);
-        CHECK(box && box->button(choice));
-        if (choice==QMessageBox::Ok) CHECK(box->icon()==QMessageBox::Information);
-        else CHECK(box->defaultButton()==box->button(QMessageBox::Cancel));
-        box->button(choice)->click();
+        CHECK(box&&box->windowTitle()=="GG-Mail");
+        CHECK(box->text()==expected||(expected==restorePrompt&&box->text().endsWith("\n"+expected)));
+        QPointer<QAbstractButton> button=box->button(choice);
+        CHECK(button&&button->isVisible()&&button->isEnabled());
+        if(choice==QMessageBox::Ok){
+            CHECK(box->icon()==QMessageBox::Information&&box->standardButtons()==QMessageBox::Ok);
+        }else{
+            CHECK(box->icon()==QMessageBox::Question&&box->standardButtons()==(QMessageBox::Yes|QMessageBox::Cancel));
+            auto* cancel=box->button(QMessageBox::Cancel);
+            CHECK(cancel&&cancel->isEnabled()&&cancel->isVisible()&&box->defaultButton()==cancel);
+        }
+        if(beforeClick){
+            beforeClick();
+            CHECK(button&&button->window()==QApplication::activeModalWidget()&&button->isVisible()&&button->isEnabled());
+        }
+        button->click();
     };
 }
 void selectAccount(QDialog* d) {
+    QPointer<QDialog> dialog=d;
+    CHECK(d->windowTitle()=="秀丸メールから移行");
     auto *source=get<QComboBox>(d,"sourceAccount");
     CHECK(source->count()==1 && source->currentText().contains("filter.txt"));
     CHECK(!get<QPushButton>(d,"inspectMigration")->isEnabled());
-    auto *target=get<QComboBox>(d,"targetAccount");
-    CHECK(target->findText("Local")>0);
+    QPointer<QComboBox> target=get<QComboBox>(d,"targetAccount");
+    CHECK(target->isEnabled()&&target->findText("Local")>0);
     target->setCurrentText("Local");
-    click(d,"inspectMigration");
+    CHECK(dialog&&target&&target->currentText()=="Local");
+    click(dialog.data(),"inspectMigration");
 }
 void saveMigration(QDialog* d) {
     auto *table=get<QTableWidget>(d,"migrationTable");
@@ -145,9 +183,10 @@ int count(const Account& account, QString path) {
 Step selectVersion(QString expected){
     return [expected](QDialog* dialog){
         auto* box=qobject_cast<QInputDialog*>(dialog);
-        CHECK(box&&box->comboBoxItems().size()==1);
+        CHECK(box&&box->windowTitle()=="過去の設定を復元"&&box->comboBoxItems().size()==1);
         CHECK(!expected.isEmpty()&&box->comboBoxItems().first().endsWith(expected));
-        box->accept();
+        CHECK(box->textValue()==box->comboBoxItems().first());
+        standardButton(box,QDialogButtonBox::Ok);
     };
 }
 void rejectedRestores(){
@@ -187,17 +226,16 @@ void rejectedRestores(){
     // after the restoration prompt opens. Its update must survive intact.
     generation_fixture::Tree competing;
     bool updated=false;
-    const auto result=generation_fixture::rejected([&]{
-        drive({selectVersion(old),[&](QDialog* d){
-            f.account().createFolder("受信/Competing");
-            competing=tree(f.parent);updated=true;
-            answer(QMessageBox::Yes)(d);
-        }},[&]{restore(nullptr,a);});
+    drive({selectVersion(old),answer(QMessageBox::Yes,restorePrompt,[&]{
+        f.account().createFolder("受信/Competing");
+        competing=tree(f.parent);updated=true;
+    })},[&]{
+        CHECK(generation_fixture::rejected([&]{restore(nullptr,a);})==registry::Code::Conflict);
     });
-    CHECK(updated&&result==registry::Code::Conflict&&tree(f.parent)==competing);
+    CHECK(updated&&tree(f.parent)==competing);
     CHECK(a.book()==current&&a.folders().contains("受信/Competing"));
     const auto folders=a.folders();
-    drive({selectVersion(old),answer(QMessageBox::Yes)},[&]{restore(nullptr,a);});
+    drive({selectVersion(old),answer(QMessageBox::Yes,restorePrompt)},[&]{restore(nullptr,a);});
     const auto restored=f.account().book();
     CHECK(first["autoIn"].toBool()&&first["autoOut"].toBool());
     CHECK(restored["autoIn"]==false&&restored["autoOut"]==false&&restored["previous"]==id);
@@ -286,8 +324,8 @@ void incompleteManagedMigrationTargets() {
                 CHECK(targets->findText(id)<0);++protectedTargets;
                 CHECK((targets->findText("Local")>0)==localAllowed);
                 if(localAllowed)++normalLocal;else ++sharedStop;
-                auto* buttons=dialog->findChild<QDialogButtonBox*>();CHECK(buttons&&buttons->button(QDialogButtonBox::Cancel));
-                buttons->button(QDialogButtonBox::Cancel)->click();
+                CHECK(dialog->windowTitle()=="秀丸メールから移行");
+                standardButton(dialog,QDialogButtonBox::Cancel);
             }},[&]{migrate(nullptr,active,{"受信",false,{}},pathString(source));});
             CHECK(tree(base)==injectedTree&&tree(f.root/"Local")==localBefore);
         }
@@ -330,8 +368,8 @@ void isolatedManagedMigrationTargets() {
             auto* targets=get<QComboBox>(dialog,"targetAccount");
             CHECK(targets->count()==3&&targets->findText(abnormal.accountId)<0);++excluded;
             CHECK(targets->findText("Local")>0&&targets->findText(normal.accountId)>0);healthy+=2;
-            auto* buttons=dialog->findChild<QDialogButtonBox*>();CHECK(buttons&&buttons->button(QDialogButtonBox::Cancel));
-            buttons->button(QDialogButtonBox::Cancel)->click();
+            CHECK(dialog->windowTitle()=="秀丸メールから移行");
+            standardButton(dialog,QDialogButtonBox::Cancel);
         }},[&]{migrate(nullptr,active,{"受信",false,{}},pathString(source));});
         CHECK(tree(f.config)==configBefore&&tree(abnormal.base)==dataBefore);
     }
@@ -378,8 +416,8 @@ void filterUiCases() {
         auto *table=get<QTableWidget>(d,"migrationTable");
         CHECK(table->rowCount()==1);
         for (auto *b:d->findChildren<QPushButton*>()) {
-            if (b->text().contains("試行")) {
-                CHECK(b->isEnabled());
+            if (b->text()=="メールで試行…") {
+                CHECK(b->isEnabled()&&b->isVisible());
                 b->click();
                 return;
             }
@@ -392,7 +430,7 @@ void filterUiCases() {
     unchanged();
     CHECK(generation_fixture::tree(root/".ggmail")==before&&a.history().isEmpty()&&a.state().isEmpty());
 
-    drive({selectAccount,saveMigration,answer(QMessageBox::Yes),answer(QMessageBox::Ok)},migrateFile);
+    drive({selectAccount,saveMigration,answer(QMessageBox::Yes,savePrompt),answer(QMessageBox::Ok,savedNotice)},migrateFile);
     unchanged();
     const auto imported=a.book();
     const auto stream=generation_fixture::stream(a);
@@ -400,19 +438,19 @@ void filterUiCases() {
     CHECK(imported["rules"].toArray().size()==1 && !pending(imported));
     CHECK(!imported["autoIn"].toBool() && !imported["autoOut"].toBool());
     CHECK(a.history().size()==1);
-    drive({selectAccount,answer(QMessageBox::Ok)},migrateFile);
+    drive({selectAccount,answer(QMessageBox::Ok,"同じ設定を取り込み済みです。既存の編集を維持し、追加は行いません。")},migrateFile);
     CHECK(a.book()==imported && a.history().size()==1);
     auto preview=[&]{showPreview(nullptr,a,inbox,a.book(),true);};
     drive({trialOnly},[&]{showPreview(nullptr,a,inbox,a.book(),false,true);});
-    drive({apply,answer(QMessageBox::Cancel)},preview);
+    drive({apply,answer(QMessageBox::Cancel,applyPrompt)},preview);
     unchanged();
     CHECK(!fs::exists(a.base/"state.json")&&a.state().isEmpty());
 
-    drive({apply,answer(QMessageBox::Yes),answer(QMessageBox::Ok)},preview);
+    drive({apply,answer(QMessageBox::Yes,applyPrompt),answer(QMessageBox::Ok,"適用 1 通　 未処理 0 通")},preview);
     originals();
     CHECK(count(a,"受信")==1 && count(a,"受信/経理")==1);
     CHECK(a.state().contains("undo"));
-    drive({answer(QMessageBox::Yes)},[&]{undo(nullptr,a);});
+    drive({answer(QMessageBox::Yes,"このアカウントで最後に行った振り分けを取り消しますか？")},[&]{undo(nullptr,a);});
     unchanged();
     CHECK(!a.state().contains("undo"));
 
@@ -427,7 +465,7 @@ void filterUiCases() {
         auto *detail=d->findChild<QPlainTextEdit*>();
         CHECK(detail && detail->toPlainText().contains("完全に削除する"));
         click(d,"saveMigration");
-    },answer(QMessageBox::Yes),answer(QMessageBox::Ok)},migrateFile);
+    },answer(QMessageBox::Yes,savePrompt),answer(QMessageBox::Ok,savedNotice)},migrateFile);
     CHECK(pending(a.book()) && !a.book()["autoIn"].toBool() && !a.book()["autoOut"].toBool());
     drive({[](QDialog* d){
         auto *model=get<QTableView>(d,"previewTable")->model();
@@ -445,11 +483,14 @@ void filterUiCases() {
     const auto saved=generation_fixture::tree(outside);
     const auto pick=selectVersion(sourceId);
     auto restoreBook=[&]{restore(nullptr,a);};
-    drive({[](QDialog* d){CHECK(qobject_cast<QInputDialog*>(d));d->reject();}},restoreBook);
+    drive({[](QDialog* d){
+        CHECK(qobject_cast<QInputDialog*>(d)&&d->windowTitle()=="過去の設定を復元");
+        standardButton(d,QDialogButtonBox::Cancel);
+    }},restoreBook);
     CHECK(generation_fixture::tree(outside)==saved);
-    drive({pick,answer(QMessageBox::Cancel)},restoreBook);
+    drive({pick,answer(QMessageBox::Cancel,restorePrompt)},restoreBook);
     CHECK(generation_fixture::tree(outside)==saved);
-    drive({pick,answer(QMessageBox::Yes)},restoreBook);
+    drive({pick,answer(QMessageBox::Yes,restorePrompt)},restoreBook);
     const auto restored=a.book();
     const auto restoredId=restored["version"].toString();
     CHECK(registry::uuid4(restoredId)&&restoredId!=priorId&&restoredId!=sourceId);
@@ -474,19 +515,20 @@ void filterUiCases() {
         auto *table=get<QTableWidget>(d,"migrationTable");
         CHECK(table->rowCount()==1 && table->item(0,1) && table->item(0,1)->text()=="要確認");
         for (auto *b:d->findChildren<QPushButton*>()) {
-            if (b->text().contains("移動先の指定")) {
-                CHECK(b->isEnabled());
+            if (b->text()=="移動先の指定…") {
+                CHECK(b->isEnabled()&&b->isVisible());
                 b->click();
                 return;
             }
         }
         CHECK(false);
     },[](QDialog* d) {
-        auto *box=qobject_cast<QInputDialog*>(d);
-        CHECK(box && box->comboBoxItems().contains("受信/経理"));
+        QPointer<QInputDialog> box=qobject_cast<QInputDialog*>(d);
+        CHECK(box&&box->windowTitle()=="フォルダの対応付け"&&box->comboBoxItems().contains("受信/経理"));
         box->setTextValue("受信/経理");
-        box->accept();
-    },saveMigration,answer(QMessageBox::Yes),answer(QMessageBox::Ok)},migrateFile);
+        CHECK(box&&box->textValue()=="受信/経理");
+        standardButton(box.data(),QDialogButtonBox::Ok);
+    },saveMigration,answer(QMessageBox::Yes,savePrompt),answer(QMessageBox::Ok,savedNotice)},migrateFile);
     CHECK(!pending(a.book()) && !a.book()["autoIn"].toBool());
     const auto rules=a.book()["rules"].toArray();
     CHECK(!rules.isEmpty());
@@ -513,13 +555,13 @@ int main(int argc,char** argv) {
         CHECK(!deadline.hasExpired());
         return 0;
     }catch(const Failure& f){
-        std::fprintf(stderr,"Filter UI test failure at line %d (%s): %s\n",f.line,stage,f.condition);
+        std::fprintf(stderr,"Filter UI test failure lang=ja at line %d (%s): %s\n",f.line,stage,f.condition);
     }catch(const gg::registry::Error& e){
-        std::fprintf(stderr,"Filter UI test failure (%s): registry code %d\n",stage,int(e.code));
+        std::fprintf(stderr,"Filter UI test failure lang=ja (%s): registry code %d\n",stage,int(e.code));
     }catch(const std::exception& e){
-        std::fprintf(stderr,"Filter UI test failure (%s): %s\n",stage,e.what());
+        std::fprintf(stderr,"Filter UI test failure lang=ja (%s): %s\n",stage,e.what());
     }catch(...){
-        std::fprintf(stderr,"Filter UI test failure (%s): unknown exception\n",stage);
+        std::fprintf(stderr,"Filter UI test failure lang=ja (%s): unknown exception\n",stage);
     }
     return 1;
 }

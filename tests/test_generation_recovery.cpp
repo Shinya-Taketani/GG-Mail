@@ -2,6 +2,7 @@
 #include "generation_fixture.hpp"
 #include "atomic_draft_review.hpp"
 #include <QApplication>
+#include <QDeadlineTimer>
 #include <QDialog>
 #include <QJsonDocument>
 #include <QMessageBox>
@@ -37,17 +38,27 @@ struct Failure {int line;const char* condition;};
 // 終了処理中に別の通知が開いても、最初の失敗を残し、以後は閉じるだけにする。
 template<class Show,class Handle> void drive(Show show,Handle handle) {
     std::exception_ptr failure;
-    bool handling=false;
+    CHECK(!QApplication::activeModalWidget());
+    QDeadlineTimer deadline(15000);
+    QPointer<QDialog> handling;
     QTimer timer;
+    timer.setSingleShot(true);
     const auto connection=QObject::connect(&timer,&QTimer::timeout,&timer,[&]() noexcept {
-        if(handling)return;
-        QScopedValueRollback<bool> guard(handling,true);
         QPointer<QDialog> dialog;
         try{
-            dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            timer.start(5);
+            auto* modal=QApplication::activeModalWidget();
+            dialog=qobject_cast<QDialog*>(modal);
+            if(!failure){
+                CHECK(timer.isActive()&&!deadline.hasExpired());
+                CHECK(!modal||dialog);
+            }
             // 進捗画面とワーカーの寿命は filterui.cpp の run() が管理する。
             if(!dialog||!dialog->isVisible()||qobject_cast<QProgressDialog*>(dialog.data()))return;
             if(!failure){
+                if(dialog==handling)return;
+                CHECK(!handling);
+                QScopedValueRollback<QPointer<QDialog>> guard(handling,dialog);
                 handle(dialog.data());
                 CHECK(!dialog||!dialog->isVisible());
                 return;
@@ -55,6 +66,7 @@ template<class Show,class Handle> void drive(Show show,Handle handle) {
         }catch(...){
             if(!failure)failure=std::current_exception();
         }
+        if(!dialog||dialog.data()!=QApplication::activeModalWidget()||qobject_cast<QProgressDialog*>(dialog.data()))return;
         try{
             if(dialog&&dialog->isVisible())dialog->reject();
         }catch(...){
@@ -74,6 +86,12 @@ template<class Show,class Handle> void drive(Show show,Handle handle) {
     timer.stop();
     QObject::disconnect(connection);
     if(failure)std::rethrow_exception(failure);
+    CHECK(!deadline.hasExpired());
+}
+void acknowledge(QMessageBox* message){
+    auto* ok=message->button(QMessageBox::Ok);
+    CHECK(message->standardButtons()==QMessageBox::Ok&&ok&&ok->isVisible()&&ok->isEnabled());
+    ok->click();
 }
 struct Folder: generation_fixture::Fixture {
     fs::path source=root/"Local/受信/msg.txt";
@@ -116,20 +134,21 @@ void undoApproval(){
         current.stage="confirm";
         drive([&]{gg::undo(nullptr,a);},[&](QDialog* dialog){
             auto* message=qobject_cast<QMessageBox*>(dialog);
-            CHECK(message);
+            CHECK(message&&message->windowTitle()=="GG-Mail");
             if(message->icon()==QMessageBox::Warning){
                 current.stage="conflict";
                 CHECK(mode==1&&confirmed&&child&&!conflict);
-                CHECK(message->text().contains("振り分け履歴が変わりました"));
+                CHECK(message->text()=="振り分け履歴が変わりました。最新の内容を確認してから取り消してください。");
                 conflict=true;
-                message->accept();return;
+                acknowledge(message);return;
             }
             CHECK(!confirmed&&message->icon()==QMessageBox::Question);
             CHECK(message->text()=="このアカウントで最後に行った振り分けを取り消しますか？");
             auto* cancel=message->button(QMessageBox::Cancel);
-            CHECK(cancel&&message->defaultButton()==cancel&&message->button(QMessageBox::Yes));
+            CHECK(cancel&&cancel->isVisible()&&cancel->isEnabled()&&message->defaultButton()==cancel);
+            CHECK(message->standardButtons()==(QMessageBox::Yes|QMessageBox::Cancel)&&message->button(QMessageBox::Yes));
             auto* answer=message->button(mode==2?QMessageBox::Cancel:QMessageBox::Yes);
-            CHECK(answer&&answer->isEnabled());
+            CHECK(answer&&answer->isVisible()&&answer->isEnabled());
             confirmed=true;
             if(mode){
                 current.stage="second-apply";
@@ -338,15 +357,18 @@ void copyDialog(const QString& language,bool late){
     QString id;
     auto handle=[&](QDialog* dialog){
         if(auto* message=qobject_cast<QMessageBox*>(dialog)){
+            CHECK(message->windowTitle()=="GG-Mail");
             if(auto* verify=message->findChild<QPushButton*>("verifyApply")){
                 current.stage="verify";
                 CHECK(fault&&approvals==1&&!verified&&!notices);
-                CHECK(message->icon()==QMessageBox::Warning&&verify->isEnabled());
+                CHECK(message->objectName()=="applyFailure"&&message->icon()==QMessageBox::Warning);
+                CHECK(message->buttonRole(verify)==QMessageBox::ActionRole&&verify->isVisible()&&verify->isEnabled());
                 auto text=late?"適用結果が不明です。コピーを再実行せず、結果を確認してください。":
                     "変更は保存されていません。条件を確認して再試行してください。";
                 CHECK(message->text()==translated(text)&&message->defaultButton()!=verify);
                 auto* hold=message->defaultButton();
                 CHECK(hold&&hold==message->escapeButton()&&hold->text()==translated("保留"));
+                CHECK(message->buttonRole(hold)==QMessageBox::RejectRole&&hold->isVisible()&&hold->isEnabled());
                 CHECK(verify->text()==translated("結果を確認"));
                 if(language!="ja")CHECK(message->text()!=QString::fromUtf8(text)&&verify->text()!="結果を確認");
                 const auto snap=generation::inspect(stream(a));
@@ -358,9 +380,10 @@ void copyDialog(const QString& language,bool late){
             }
             if(auto* yes=message->button(QMessageBox::Yes)){
                 current.stage="confirm";
-                CHECK(message->icon()==QMessageBox::Question&&yes->isEnabled());
+                CHECK(message->icon()==QMessageBox::Question&&yes->isVisible()&&yes->isEnabled());
+                CHECK(message->standardButtons()==(QMessageBox::Yes|QMessageBox::Cancel));
                 auto* cancel=message->button(QMessageBox::Cancel);
-                CHECK(cancel&&message->defaultButton()==cancel);
+                CHECK(cancel&&cancel->isVisible()&&cancel->isEnabled()&&message->defaultButton()==cancel);
                 if(message->text()==translated("準備中の操作を中止しますか？")){
                     CHECK(!late&&verified==1&&approvals==1&&!aborts&&!notices);
                     ++aborts;
@@ -381,15 +404,20 @@ void copyDialog(const QString& language,bool late){
                         auto* repeat=message->findChild<QPushButton*>("repeatTrial");
                         auto* hold=message->defaultButton();
                         CHECK(repeat&&repeat->text()==translated("もう一度試行"));
+                        CHECK(message->buttonRole(repeat)==QMessageBox::ActionRole&&repeat->isVisible()&&repeat->isEnabled());
                         CHECK(hold&&hold!=repeat&&hold==message->escapeButton()&&hold->text()==translated("保留"));
+                        CHECK(message->buttonRole(hold)==QMessageBox::RejectRole&&hold->isVisible()&&hold->isEnabled());
+                        ++notices;hold->click();return;
                     }
                 }else CHECK(message->text()==translated("適用 %1 通　 未処理 %2 通").arg(1).arg(0));
-                ++notices;message->accept();
+                ++notices;acknowledge(message);
             }
         }else{
             current.stage="preview";
+            CHECK(dialog->windowTitle()==translated("振り分け結果の確認"));
             auto* button=dialog->findChild<QPushButton*>("applyPreview");
-            CHECK(button&&button->isEnabled()&&button->text()==translated("変更を適用（%1 通）").arg(1));
+            CHECK(button&&button->window()==dialog&&button->isVisible()&&button->isEnabled());
+            CHECK(button->text()==translated("変更を適用（%1 通）").arg(1));
             CHECK(previews==notices&&previews<2);
             ++previews;button->click();
         }

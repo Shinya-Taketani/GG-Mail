@@ -10,6 +10,7 @@
 #include <QInputDialog>
 #include <QComboBox>
 #include <dirent.h>
+#include <limits.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <QToolButton>
@@ -19,6 +20,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QDateTime>
+#include <QDeadlineTimer>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
@@ -34,12 +36,17 @@
 #include <QMessageBox>
 #include <QPersistentModelIndex>
 #include <QPointer>
+#include <QProgressDialog>
+#include <QScopedValueRollback>
 #include <QSignalBlocker>
 #include <QTemporaryDir>
 #include <QTranslator>
 #include <QTimer>
 
 #include <iostream>
+#include <exception>
+#include <source_location>
+#include <cstdio>
 #include <map>
 #include <set>
 #include <QTreeWidgetItemIterator>
@@ -118,14 +125,28 @@ class Window final : public QMainWindow {
     QPoint dragStart;
     bool dragging=false;
     QList<gg::Row> records;
-    void invalidSelection(bool resource=false) {
+    bool invalidatingSelection=false,editingDraft=false;
+    void invalidSelection(bool resource=false) noexcept {
+        if(invalidatingSelection)return;
+        QScopedValueRollback<bool> guard(invalidatingSelection,true);
+        // 通知や再読込のシグナルより前に保存権限を取り消す。再読込失敗でも自動復帰させない。
         selectionState=SelectionState::AwaitSelection;
-        load(nullptr);
-        reload();
-        filters->aboutToShow();
-        ui.statusbar->showMessage(resource?
-            tr("利用できるファイル数が不足しています。他の処理を閉じて再試行してください。"):
-            tr("選択していた保存先が変更されました。一覧で保存先を選び直してください。"));
+        folder=-1;
+        selectedAccount.reset();
+        selectedReference.reset();
+        try{
+            load(nullptr);
+            reload();
+            filters->aboutToShow();
+        }catch(const gg::registry::Error& error){
+            resource=resource||error.code==gg::registry::Code::Resource;
+            std::fputs("GG-Mail: selection refresh failed\n",stderr);
+        }catch(...){std::fputs("GG-Mail: selection reset failed\n",stderr);}
+        try{
+            ui.statusbar->showMessage(resource?
+                tr("利用できるファイル数が不足しています。他の処理を閉じて再試行してください。"):
+                tr("選択していた保存先が変更されました。一覧で保存先を選び直してください。"));
+        }catch(...){std::fputs("GG-Mail: selection notification failed\n",stderr);}
     }
     bool canStart(const std::shared_ptr<gg::Account>& target) {
         try {
@@ -489,18 +510,25 @@ class Window final : public QMainWindow {
         }
     }
     void newDraft() {
-        if (folder < 0) return;
-        auto account = directories.at(folder).account;
+        if (folder < 0||editingDraft||invalidatingSelection) return;
+        QScopedValueRollback<bool> guard(editingDraft,true);
         auto selected=selectedAccount;
         if(!selected||selectionState!=SelectionState::Selected)return;
+        fs::path account;
         gg::AccountReference editingTarget;
-        try {if(!canStart(selected))return;editingTarget=selected->reference();}
-        catch(const gg::registry::Error& error) {
-            QMessageBox::warning(this,tr("保存できません"),error.code==gg::registry::Code::Resource?
-                tr("利用できるファイル数が不足しています。他の処理を閉じて再試行してください。"):
-                tr("保存先を確認できません。入力内容を保持しています。対象を復旧してから再確認してください。"));
-            return;
+        try {
+            if(!canStart(selected))return;
+            account=directories.at(folder).account;
+            editingTarget=selected->reference();
+            gg::registry::require(account==selected->account&&selectedReference&&editingTarget==*selectedReference,
+                                  gg::registry::Code::Reconfirm);
         }
+        catch(const gg::registry::Error& error) {
+            invalidSelection(error.code==gg::registry::Code::Resource);return;
+        }catch(const fs::filesystem_error& error){
+            invalidSelection(error.code()==std::errc::too_many_files_open||
+                             error.code()==std::errc::too_many_files_open_in_system);return;
+        }catch(...){invalidSelection();return;}
         QDialog dialog(this);
         dialog.setWindowTitle(tr("新規草稿"));
         dialog.resize(650, 460);
@@ -738,19 +766,297 @@ public:
         if(!sample&&mail::managed(root))
             ui.statusbar->showMessage(tr("旧形式は読み取り専用です。設定から別の保存先へ移行してください。"));
     }
-    bool selectByInput(const fs::path& path,bool keyboard=false) {
+    // 自己試験専用。例外の再送出先は外側の試験処理か、親の保護済みコールバックに限る。
+    struct UiFailure {
+        const char* expected;
+        const char* reason;
+        std::source_location where;
+    };
+    static void expect(bool ok,const char* expected,const char* reason="条件不一致",
+                       std::source_location where=std::source_location::current()) {
+        if(!ok)throw UiFailure{expected,reason,where};
+    }
+    using Dialog=QPointer<QDialog>;
+    struct UiDriver {
+        QString language,scenario="startup";
+        const char* stage="初期画面";
+        const char* firstStage=nullptr;
+        std::exception_ptr first;
+        QTimer* current=nullptr;
+
+        explicit UiDriver(const QString& code):language(code) {}
+        void record(const char* step) noexcept {
+            if(!first){first=std::current_exception();firstStage=step;}
+        }
+        void checkFailure() const {
+            if(first)std::rethrow_exception(first);
+        }
+        bool run(const std::function<void()>& body) {
+            try{body();checkFailure();return true;}
+            catch(...){record(stage);}
+            std::cerr<<"UI failure lang="<<language.toStdString()<<" case="<<scenario.toStdString()
+                     <<" stage="<<firstStage<<" file=src/main.cpp";
+            try{checkFailure();}
+            catch(const UiFailure& e){
+                std::cerr<<":"<<e.where.line()<<" expected="<<e.expected<<" reason="<<e.reason;
+            }catch(const fs::filesystem_error& e){
+                std::cerr<<" expected=合成ファイル操作の成功 reason="<<e.what();
+            }catch(const gg::registry::Error& e){
+                std::cerr<<" expected=対象操作の完了 reason=registry-code-"<<int(e.code);
+            }catch(const std::exception& e){
+                std::cerr<<" expected=試験段階の完了 reason="<<e.what();
+            }catch(...){std::cerr<<" expected=試験段階の完了 reason=不明な例外";}
+            std::cerr<<std::endl;
+            return false;
+        }
+
+        // 同期的な exec() の範囲だけ監視する。子画面には固有の監視を置き、
+        // 親の再入から同じ操作を繰り返さない。失敗後は対象ウィンドウ配下のみ閉じる。
+        using Step=std::function<void(Dialog,int)>;
+        void drive(QWidget* parent,const char* phase,const std::function<void()>& show,
+                   const Step& handle={},int count=1) {
+            checkFailure();
+            QPointer<QWidget> owner=parent;
+            QScopedValueRollback<const char*> context(stage,phase);
+            expect(owner&&owner->isVisible(),"操作対象の親画面");
+            QTimer timer;
+            QScopedValueRollback<QTimer*> scope(current,&timer);
+            QDeadlineTimer deadline(5000);
+            timer.setSingleShot(true);
+            int seen=0;
+            Dialog processing;
+            const auto connection=QObject::connect(&timer,&QTimer::timeout,&timer,[&]() noexcept {
+                Dialog active;
+                try{
+                    timer.start(5);
+                    if(current!=&timer)return;
+                    auto* modal=QApplication::activeModalWidget();
+                    if(!modal||modal==owner.data()||!modal->isVisible()){
+                        if(!first&&!deadline.hasExpired())return;
+                        // activeModalWidget() が得られない場合も親画面そのものは閉じない。
+                        if(owner)for(auto* candidate:owner->findChildren<QDialog*>())
+                            if(candidate->isVisible()&&candidate->isModal()&&!qobject_cast<QProgressDialog*>(candidate))active=candidate;
+                        expect(false,"操作対象のモーダル画面","期限超過または画面消失");
+                    }
+                    if(qobject_cast<QProgressDialog*>(modal))return; // ワーカーの終了は移行処理側で待つ
+                    QWidget* ancestor=modal->parentWidget();
+                    while(ancestor&&ancestor!=owner.data())ancestor=ancestor->parentWidget();
+                    expect(ancestor!=nullptr,"対象画面の子ダイアログ","別のウィンドウ");
+                    active=qobject_cast<QDialog*>(modal);
+                    expect(bool(active),"対象のダイアログ","想定外の画面");
+                    if(!first){
+                        expect(!deadline.hasExpired(),"画面操作の完了","期限超過");
+                        if(active==processing)return;
+                        expect(!processing&&handle&&seen<count,"予定した画面のみ","想定外のダイアログ");
+                        QScopedValueRollback<Dialog> guard(processing,active);
+                        handle(active,seen++);
+                        checkFailure();
+                        expect(!active||!active->isVisible(),"操作した画面が閉じる","操作後も表示中");
+                        return;
+                    }
+                }catch(...){record(stage);}
+                try{if(active&&active->isVisible())active->reject();}
+                catch(...){std::fputs("UI dialog rejection failed\n",stderr);}
+                try{if(active&&active->isVisible())active->QDialog::done(QDialog::Rejected);}
+                catch(...){std::fputs("UI dialog completion failed\n",stderr);}
+            });
+            expect(bool(connection),"監視接続");
+            timer.start(0);
+            expect(timer.isActive(),"監視タイマー開始");
+            try{
+                show();
+                checkFailure();
+                expect(!deadline.hasExpired(),"画面操作の完了","期限超過");
+                expect(seen==(handle?count:0),"予定した全画面を確認","未到達");
+            }catch(...){record(stage);}
+            timer.stop();
+            QObject::disconnect(connection);
+            checkFailure();
+        }
+
+        // 注入条件の判定や交換用ファイル作成の失敗を、意図した障害として扱わない。
+        // 障害だけを保存層に渡し、準備失敗は試験側にも残して以後の承認を止める。
+        gg::registry::Checkpoint inject(std::function<bool(std::string_view)> prepare,
+                                       gg::registry::Code code=gg::registry::Code::Io) {
+            return [this,prepare=std::move(prepare),code](const char* point) {
+                try{
+                    checkFailure();
+                    if(!prepare(point))return;
+                }catch(...){
+                    record("障害注入の準備");
+                    throw gg::registry::Error(gg::registry::Code::Io);
+                }
+                throw gg::registry::Error(code);
+            };
+        }
+    };
+
+    template<class T> static QPointer<T> child(Dialog dialog,const char* name) {
+        expect(dialog&&dialog->isVisible()&&dialog.data()==QApplication::activeModalWidget(),
+               name,"対象画面が非表示または消滅");
+        QPointer<T> part=dialog->findChild<T*>(name);
+        expect(part&&part->isVisible(),name,"必要部品なし");
+        return part;
+    }
+    static void click(QAbstractButton* button,const char* name) {
+        expect(button&&button->isVisible()&&button->isEnabled(),name,"ボタンなしまたは操作不可");
+        button->click();
+    }
+    static void message(Dialog dialog,const QString& title,const QString& text,bool question=false) {
+        auto* box=qobject_cast<QMessageBox*>(dialog.data());
+        expect(box&&box->windowTitle()==title&&box->text()==text,"通知の種別・表題・本文","想定外の画面");
+        const auto choice=question?QMessageBox::Yes:QMessageBox::Ok;
+        expect(box->icon()==(question?QMessageBox::Question:QMessageBox::Warning)&&
+               box->standardButtons()==(question?(QMessageBox::Yes|QMessageBox::Cancel):QMessageBox::StandardButtons(QMessageBox::Ok)),
+               "確認はYes/Cancel、警告はOk");
+        click(box->button(choice),question?"Yes":"Ok");
+    }
+    static QString changedWarning() {return tr("保存先が変更された可能性があります。入力内容を保持しています。「保存先を再確認」で現在の対象を確認してから保存してください。");}
+    static QString preparationWarning() {return tr("保存先の準備中に失敗しました。草稿はまだ作成していません。入力内容を保持しています。「保存先を再確認」で同じ対象を確認して同期を完了してください。");}
+    static QString uncertainWarning() {return tr("保存結果を確認できません。入力内容を保持しています。「保存結果を確認」で同じ草稿を確認してください。再保存は停止しています。");}
+
+    template<class Body> void driveDraft(UiDriver& driver,Body body) {
+        driver.drive(this,"新規草稿",[&]{
+            expect(compose&&compose->isEnabled(),"草稿操作可能");
+            compose->trigger();
+        },[&](Dialog dialog,int){
+            expect(dialog->windowTitle()==tr("新規草稿")&&dialog->metaObject()==&QDialog::staticMetaObject,
+                   "新規草稿ダイアログ","想定外の画面");
+            body(dialog);
+        });
+    }
+    static void finishDraft(Dialog dialog,const char* button) {
+        const bool cancel=std::string_view(button)=="draftCancel";
+        click(child<QPushButton>(dialog,button),button);
+        expect(dialog&&!dialog->isVisible()&&dialog->result()==(cancel?QDialog::Rejected:QDialog::Accepted),
+               cancel?"草稿取消":"草稿保存・結果確定");
+    }
+    static void draftWarning(UiDriver& driver,Dialog dialog,const QString& text,const char* action="draftSave") {
+        driver.drive(dialog,action,[&]{click(child<QPushButton>(dialog,action),action);},[&](Dialog box,int){
+            message(box,std::string_view(action)=="draftConfirmResult"?tr("保存結果を確認"):tr("保存できません"),text);
+        });
+    }
+    void reconfirmDraft(UiDriver& driver,Dialog dialog,bool allowed) {
+        if(!allowed){
+            draftWarning(driver,dialog,tr("保存先を確認できません。入力内容を保持しています。対象を復旧してから再確認してください。"),"draftReconfirm");
+            return;
+        }
+        driver.drive(dialog,"保存先再確認",[&]{click(child<QPushButton>(dialog,"draftReconfirm"),"draftReconfirm");},
+            [&](Dialog box,int){
+                message(box,tr("保存先を再確認"),
+                        tr("現在の「%1 / 草稿」を保存先として確認しますか？ 入力内容を保持して、本人の保存操作を待ちます。").arg(accountLabel(root/"Local")),true);
+            });
+    }
+    struct DraftFields {
+        QString subject,body;
+        fs::path attachment;
+        void fill(UiDriver& driver,Dialog dialog) const {
+            child<QLineEdit>(dialog,"draftFrom")->setText("sender@example.invalid");
+            child<QLineEdit>(dialog,"draftTo")->setText("recipient@example.invalid");
+            child<QLineEdit>(dialog,"draftSubject")->setText(subject);
+            child<QPlainTextEdit>(dialog,"draftBody")->setPlainText(body);
+            if(!attachment.empty()){
+                driver.drive(dialog,"添付選択",[&]{click(child<QPushButton>(dialog,"draftAttachment"),"draftAttachment");},
+                    [&](Dialog active,int){
+                        QPointer<QFileDialog> chooser=qobject_cast<QFileDialog*>(active.data());
+                        expect(chooser&&chooser->windowTitle()==tr("添付ファイルの選択")&&
+                               chooser->fileMode()==QFileDialog::ExistingFile,"添付ファイル選択画面");
+                        chooser->selectFile(display(attachment));
+                        expect(chooser&&chooser->selectedFiles()==QStringList{display(attachment)},"合成添付の選択");
+                        auto* box=chooser->findChild<QDialogButtonBox*>();
+                        expect(box!=nullptr,"添付ファイル選択ボタン");
+                        click(box->button(QDialogButtonBox::Open),"添付ファイルを開く");
+                    });
+            }
+            verify(dialog);
+        }
+        void verify(Dialog dialog,bool invalid=false) const {
+            expect(child<QLineEdit>(dialog,"draftFrom")->text()=="sender@example.invalid"&&
+                   child<QLineEdit>(dialog,"draftTo")->text()==(invalid?"badaddress":"recipient@example.invalid")&&
+                   child<QLineEdit>(dialog,"draftSubject")->text()==subject&&
+                   child<QPlainTextEdit>(dialog,"draftBody")->toPlainText()==body&&
+                   (attachment.empty()||child<QPushButton>(dialog,"draftAttachment")->text().contains("synthetic-attachment.txt")),
+                   "差出人・宛先・件名・本文・添付の保持");
+        }
+        void controls(Dialog dialog,bool save,bool frozen) const {
+            verify(dialog);
+            expect(child<QPushButton>(dialog,"draftSave")->isEnabled()==save&&
+                   child<QPushButton>(dialog,"draftReconfirm")->isEnabled()==!frozen&&
+                   child<QPushButton>(dialog,"draftConfirmResult")->isEnabled()==frozen&&
+                   child<QPushButton>(dialog,"draftAttachment")->isEnabled()==!frozen,
+                   "保存・再確認・結果確認・添付の有効状態");
+            for(const auto* name:{"draftFrom","draftTo","draftSubject"}){
+                auto edit=child<QLineEdit>(dialog,name);
+                expect(edit->isEnabled()&&edit->isReadOnly()==frozen,name,"編集状態不一致");
+            }
+            auto edit=child<QPlainTextEdit>(dialog,"draftBody");
+            expect(edit->isEnabled()&&edit->isReadOnly()==frozen,"本文の編集状態");
+        }
+        void checkFrozen(Dialog dialog) const {
+            controls(dialog,false,true);
+            auto input=[](QPointer<QWidget> edit){
+                QKeyEvent key(QEvent::KeyPress,Qt::Key_X,Qt::NoModifier,"X");
+                QApplication::sendEvent(edit,&key);
+                expect(!edit.isNull(),"入力後も編集欄が存在する");
+                QInputMethodEvent insertion;insertion.setCommitString("Synthetic pasted input");
+                QApplication::sendEvent(edit,&insertion);
+            };
+            auto select=[](QPointer<QWidget> edit){
+                edit->setFocus();
+                expect(!edit.isNull(),"フォーカス後も編集欄が存在する");
+                QKeyEvent key(QEvent::KeyPress,Qt::Key_A,Qt::ControlModifier);
+                QApplication::sendEvent(edit,&key);
+            };
+            for(const auto* name:{"draftFrom","draftTo","draftSubject"}){
+                auto edit=child<QLineEdit>(dialog,name);
+                select(edit.data());expect(edit&&edit->hasSelectedText(),"読取専用欄で選択可能");
+                input(edit.data());
+            }
+            auto bodyEdit=child<QPlainTextEdit>(dialog,"draftBody");
+            select(bodyEdit.data());expect(bodyEdit&&bodyEdit->textCursor().hasSelection(),"読取専用本文で選択可能");
+            input(bodyEdit.data());
+            auto attach=child<QPushButton>(dialog,"draftAttachment");
+            expect(!attach->isEnabled(),"結果不明時の添付変更禁止");
+            attach->click(); // 無効なボタンに対する負の対照
+            controls(dialog,false,true);
+        }
+    };
+
+    void checkUiFailures(UiDriver& driver) {
+        for(const auto* fault:{"missing","unexpected","rename"}){
+            driver.scenario=QString("driver-%1").arg(fault);
+            UiDriver probe(driver.language);
+            QDialog dialog(this);
+            bool detected=false;
+            try{
+                probe.drive(this,"自己試験の異常対照",[&]{dialog.exec();},[&](Dialog active,int){
+                    if(std::string_view(fault)=="missing")child<QPushButton>(active,"draftSave");
+                    else if(std::string_view(fault)=="unexpected")message(active,"GG-Mail","synthetic",true);
+                    else fs::rename(root/"missing-review-source",root/"unused-review-target");
+                });
+            }catch(const UiFailure& error){
+                detected=std::string_view(error.reason)==(std::string_view(fault)=="missing"?"必要部品なし":"想定外の画面");
+            }catch(const fs::filesystem_error& error){
+                detected=std::string_view(fault)=="rename"&&error.code()==std::errc::no_such_file_or_directory;
+            }
+            expect(detected&&probe.first&&!probe.current&&!dialog.isVisible()&&dialog.result()==QDialog::Rejected,
+                   "異常を検出、最初の失敗を保持、クリックせず対象を閉じる");
+        }
+    }
+    bool selectByInput(const fs::path& path,bool keyboard=false,bool allowEmpty=false) {
         QPersistentModelIndex target;
         for(QTreeWidgetItemIterator walk(ui.folders);*walk;++walk){
             const auto data=(*walk)->data(0,Qt::UserRole);
             if(!data.isValid())continue;
             bool valid=false;
             const int index=data.toInt(&valid);
-            if(!valid||index<0||std::size_t(index)>=directories.size())return false;
+            expect(valid&&index>=0&&std::size_t(index)<directories.size(),"選択先インデックス");
             if(directories.at(index).path==path){target=ui.folders->indexFromItem(*walk);break;}
         }
-        if(!target.isValid())return false;
+        if(allowEmpty&&directories.empty()&&ui.folders->topLevelItemCount()==0)return false;
+        expect(target.isValid(),"必要な選択項目","一覧から対象欠落");
         ui.folders->scrollToItem(ui.folders->itemFromIndex(target));ui.folders->setFocus();
-        if(!target.isValid())return false;
+        expect(target.isValid(),"フォーカス後に選択項目が存在");
         if(keyboard){
             auto key=[&](int code){QKeyEvent press(QEvent::KeyPress,code,Qt::NoModifier);QApplication::sendEvent(ui.folders,&press);};
             key(Qt::Key_Home);
@@ -769,23 +1075,32 @@ public:
         if(key){
             activateWindow();setFocus();QApplication::processEvents();
             auto* action=findChild<QAction*>("reloadAction");bool triggered=false;
-            const auto connection=connect(action,&QAction::triggered,this,[&]{triggered=true;});
+            expect(action&&action->isEnabled(),"F5アクション");
+            QObject receiver;
+            const auto connection=connect(action,&QAction::triggered,&receiver,[&triggered]() noexcept {triggered=true;});
+            expect(bool(connection),"F5接続");
             QKeyEvent event(QEvent::KeyPress,Qt::Key_F5,Qt::NoModifier);QApplication::sendEvent(this,&event);
-            disconnect(connection);mail::ensure(triggered);
-        }else ui.reload->click();
+            disconnect(connection);expect(triggered,"F5再読込到達");
+        }else click(ui.reload,"再読込");
         QApplication::processEvents();
     }
-    bool blockedActions() {
+    bool blockedActions(UiDriver& driver) {
         filters->aboutToShow();
         if(folder>=0||selectedAccount||ui.folders->currentItem()||!ui.folders->selectedItems().isEmpty()||
             compose->isEnabled()||ui.compose->isEnabled())return false;
         for(auto* action:filters->actions())if(!action->isSeparator()&&action->isEnabled())return false;
-        QKeyEvent newKey(QEvent::KeyPress,Qt::Key_N,Qt::ControlModifier);QApplication::sendEvent(this,&newKey);
-        compose->trigger();
-        for(auto* action:filters->actions())if(!action->isSeparator())action->trigger();
+        driver.drive(this,"未選択時に操作禁止",[&]{
+            QKeyEvent newKey(QEvent::KeyPress,Qt::Key_N,Qt::ControlModifier);
+            QApplication::sendEvent(this,&newKey);driver.checkFailure();
+            compose->trigger();driver.checkFailure();
+            for(auto* action:filters->actions())if(!action->isSeparator()){
+                action->trigger();
+                driver.checkFailure();
+            }
+        });
         return !QApplication::activeModalWidget();
     }
-    bool automaticSelectionBlocked() {
+    bool automaticSelectionBlocked(UiDriver& driver) {
         // Acquire both items after the final reload. A null child would make
         // setCurrentItem(nullptr) a no-op and skip the signal under test.
         auto* parent=ui.folders->topLevelItem(0);
@@ -793,194 +1108,175 @@ public:
         auto* child=parent->child(0);
         if(!child||!child->data(0,Qt::UserRole).isValid())return false;
         ui.folders->setCurrentItem(child);
-        return blockedActions();
+        return blockedActions(driver);
     }
 
-    bool g8(const QString& lang){
+    bool g8(const QString& lang,UiDriver& driver){
         for(int kind=0;kind<3;kind++)for(bool draft:{false,true}){
+            driver.scenario=QString("G8-%1-%2").arg(kind).arg(draft?"draft":"rules");
+            driver.stage="交換準備";
             auto data=root.parent_path()/("g8-"+std::to_string(kind)+std::to_string(draft))/"mail";
             mail::makeFolder(data.parent_path());gg::migration2::create(data,data.parent_path()/"config/gg-mail-v2");
             auto l=std::make_shared<gg::registry::StorageLocator>(data,data.parent_path()/"config/gg-mail-v2");
             gg::Account a(data/"Local",l);a.save(a.book());
             Window w(data,true,l,now);w.show();QApplication::processEvents();
-            if(!w.selectByInput(data/"Local/受信")||w.ui.messages->rowCount()!=1||!w.compose->isEnabled())return false;
+            expect(w.selectByInput(data/"Local/受信")&&w.ui.messages->rowCount()==1&&w.compose->isEnabled(),"受信1通、操作可能");
             auto path=kind==0?a.base:kind==1?data/"Local/草稿":data/"Local";
             fs::rename(path,data.parent_path()/"retained");mail::makeFolder(path);
             const auto status=w.ui.statusbar->currentMessage();
-            int dialogs=0;QTimer t;connect(&t,&QTimer::timeout,&w,[&]{
-                if(auto* q=qobject_cast<QDialog*>(QApplication::activeModalWidget())){dialogs++;q->reject();}
-            });t.start(0);
-            auto* manage=w.findChild<QAction*>("manageRules");
-            if(!manage)return false;
-            if(draft)w.ui.compose->click();else manage->trigger();
-            t.stop();
-            if(status==w.ui.statusbar->currentMessage()||!w.blockedActions()||!fs::is_empty(path))return false;
+            driver.drive(&w,"交換先を拒否",[&]{
+                auto* manage=w.findChild<QAction*>("manageRules");
+                expect(manage&&manage->isEnabled()&&w.ui.compose->isEnabled(),"管理・草稿操作が可能");
+                if(draft)w.ui.compose->click();else manage->trigger();
+            });
+            driver.stage="交換先の保護";
+            expect(status!=w.ui.statusbar->currentMessage()&&w.blockedActions(driver)&&fs::is_empty(path),"通知・選択解除・書込みなし");
             w.activateWindow();QApplication::processEvents();w.pressReload(false);w.pressReload(true);
-            if(!w.blockedActions()||!fs::is_empty(path))return false;
+            expect(w.blockedActions(driver)&&fs::is_empty(path),"再読込後も書込みなし");
             fs::rename(path,data.parent_path()/"foreign");fs::rename(data.parent_path()/"retained",path);
             w.pressReload(true);
-            if(!w.blockedActions()||!w.automaticSelectionBlocked())return false;
-            std::cout<<"G8 lang="<<lang.toStdString()<<" target="<<kind<<" draft="<<draft<<" dialogs="<<dialogs<<" notified="<<(status!=w.ui.statusbar->currentMessage())<<" compose="<<w.compose->isEnabled()<<" inbox="<<w.ui.messages->rowCount()<<" foreignEmpty="<<fs::is_empty(data.parent_path()/"foreign")<<std::endl;
-            if(!w.selectByInput(data/"Local/受信",draft)||!w.compose->isEnabled()||w.batch.errors||
-               w.ui.messages->rowCount()!=1||!fs::is_empty(data.parent_path()/"foreign"))return false;
+            driver.stage="元の実体へ復旧";
+            expect(w.blockedActions(driver)&&w.automaticSelectionBlocked(driver),"自動選択禁止");
+            std::cout<<"G8 lang="<<lang.toStdString()<<" target="<<kind<<" draft="<<draft<<" dialogs=0 notified="<<(status!=w.ui.statusbar->currentMessage())<<" compose="<<w.compose->isEnabled()<<" inbox="<<w.ui.messages->rowCount()<<" foreignEmpty="<<fs::is_empty(data.parent_path()/"foreign")<<std::endl;
+            expect(w.selectByInput(data/"Local/受信",draft)&&w.inboxReady()&&fs::is_empty(data.parent_path()/"foreign"),
+                   "明示再選択後に受信1通、本文・草稿操作あり、交換先不変");
         }
         return true;
     }
+    bool inboxReady() const {
+        return selectedAccount&&!batch.errors&&compose->isEnabled()&&ui.compose->isEnabled()&&
+               ui.messages->rowCount()==1&&!ui.body->toPlainText().isEmpty();
+    }
     bool check(const QString& code) {
+        UiDriver driver(code);
+        return driver.run([&]{
+            checkUiFailures(driver);
+            checkDrafts(code,driver);
+            expect(g8(code,driver),"G8");
+            checkReview03(code,driver);
+            checkReview04Rules(code,driver);
+            checkReview04Drafts(code,driver);
+        });
+    }
+    void checkDrafts(const QString& code,UiDriver& driver) {
+        driver.scenario="locale";
         const QString menu = code == "zh" ? "文件" : code == "en" ? "File" : "ファイル";
         const QString subject = code == "zh" ? "主题" : code == "en" ? "Subject" : "件名";
-        if(filters->title()!=(code=="zh"?"筛选":code=="en"?"Filters":"振り分け"))return false;
-        if (fileMenu->title() != menu || ui.messages->horizontalHeaderItem(0)->text() != subject
-            || !compose->isEnabled() || ui.messages->rowCount() != 1
-            || !ui.body->toPlainText().contains("日本語 / English / 中文")) return false;
+        const auto* header=ui.messages->horizontalHeaderItem(0);
+        expect(filters->title()==(code=="zh"?"筛选":code=="en"?"Filters":"振り分け")&&
+               fileMenu->title()==menu&&header&&header->text()==subject&&compose->isEnabled()&&ui.messages->rowCount()==1&&
+               ui.body->toPlainText().contains("日本語 / English / 中文"),"メニュー・見出し・本文・草稿操作");
         ui.search->setText("ZZZ-NOT-FOUND");
-        if (ui.messages->rowCount() || !ui.body->toPlainText().isEmpty()) return false;
-        ui.search->clear();if(ui.messages->rowCount()!=1)return false;
+        expect(!ui.messages->rowCount()&&ui.body->toPlainText().isEmpty(),"検索結果なし");
+        ui.search->clear();expect(ui.messages->rowCount()==1,"検索解除後1通");
         const auto held=root.parent_path()/"selected-review-held";
         const auto attachment=root.parent_path()/"synthetic-attachment.txt";
-        {QFile f(display(attachment));if(!f.open(QIODevice::WriteOnly)||f.write("Synthetic attachment")!=20)return false;}
-        auto fill=[&](QDialog* d)->bool {
-            auto* from=d->findChild<QLineEdit*>("draftFrom");auto* to=d->findChild<QLineEdit*>("draftTo");
-            auto* title=d->findChild<QLineEdit*>("draftSubject");auto* body=d->findChild<QPlainTextEdit*>("draftBody");
-            auto* attach=d->findChild<QPushButton*>("draftAttachment");
-            if(!from||!to||!title||!body||!attach)return false;
-            from->setText("sender@example.invalid");to->setText("recipient@example.invalid");
-            title->setText("Retained synthetic input");body->setPlainText("Keep all input");
-            QTimer::singleShot(0,d,[&]{auto* chooser=qobject_cast<QFileDialog*>(QApplication::activeModalWidget());
-                if(chooser){chooser->selectFile(display(attachment));QMetaObject::invokeMethod(chooser,"accept");}});
-            attach->click();
-            return attach->text().contains("synthetic-attachment.txt");
-        };
-        auto retained=[&](QDialog* d){return d->findChild<QLineEdit*>("draftFrom")->text()=="sender@example.invalid"&&
-            d->findChild<QLineEdit*>("draftTo")->text()=="recipient@example.invalid"&&
-            d->findChild<QLineEdit*>("draftSubject")->text()=="Retained synthetic input"&&
-            d->findChild<QPlainTextEdit*>("draftBody")->toPlainText()=="Keep all input"&&
-            d->findChild<QPushButton*>("draftAttachment")->text().contains("synthetic-attachment.txt");};
-        auto frozenInputs=[&](QDialog* d) {
-            bool selectable=true;
-            for(const auto* name:{"draftFrom","draftTo","draftSubject"}) {
-                auto* edit=d->findChild<QLineEdit*>(name);
-                if(!edit||!edit->isReadOnly()||!edit->isEnabled())return false;
-                edit->setFocus();
-                QKeyEvent select(QEvent::KeyPress,Qt::Key_A,Qt::ControlModifier);
-                QApplication::sendEvent(edit,&select);selectable=selectable&&edit->hasSelectedText();
-                QKeyEvent key(QEvent::KeyPress,Qt::Key_X,Qt::NoModifier,"X");QApplication::sendEvent(edit,&key);
-                // Multicharacter text insertion without touching the real
-                // clipboard exercises the same editor insertion boundary.
-                QInputMethodEvent insertion;insertion.setCommitString("Synthetic pasted input");
-                QApplication::sendEvent(edit,&insertion);
-            }
-            auto* edit=d->findChild<QPlainTextEdit*>("draftBody");
-            if(!edit||!edit->isReadOnly()||!edit->isEnabled())return false;
-            edit->setFocus();QKeyEvent select(QEvent::KeyPress,Qt::Key_A,Qt::ControlModifier);QApplication::sendEvent(edit,&select);
-            selectable=selectable&&edit->textCursor().hasSelection();
-            QKeyEvent key(QEvent::KeyPress,Qt::Key_X,Qt::NoModifier,"X");QApplication::sendEvent(edit,&key);
-            QInputMethodEvent insertion;insertion.setCommitString("Synthetic pasted input");QApplication::sendEvent(edit,&insertion);
-            auto* attach=d->findChild<QPushButton*>("draftAttachment");
-            if(attach->isEnabled())return false;
-            attach->click();
-            return selectable&&retained(d)&&!QApplication::activeModalWidget()->inherits("QFileDialog");
-        };
-        auto replace=[&]{fs::rename(root/"Local",held);mail::makeFolder(root/"Local");
-            for(const auto& name:mail::topNames)if(name!="User")mail::makeFolder(root/"Local"/name);};
+        {QFile f(display(attachment));expect(f.open(QIODevice::WriteOnly)&&f.write("Synthetic attachment")==20&&f.flush(),"合成添付作成");}
+        const DraftFields fields{"Retained synthetic input","Keep all input",attachment};
         auto restore=[&]{fs::remove_all(root/"Local");fs::rename(held,root/"Local");};
         for(bool doSave:{false,true}){
-            bool ok=false;
-            QTimer::singleShot(0,this,[&] {
-                auto* d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!d)return;
-                if(!fill(d)){d->reject();return;}
-                replace();
-                auto* save=d->findChild<QPushButton*>("draftSave");auto* reconfirm=d->findChild<QPushButton*>("draftReconfirm");
-                QTimer::singleShot(0,d,[]{if(auto* warning=qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))warning->accept();});
-                save->click();
-                if(!retained(d)||save->isEnabled()||!reconfirm->isEnabled()){d->reject();return;}
-                QTimer::singleShot(0,d,[]{if(auto* question=qobject_cast<QMessageBox*>(QApplication::activeModalWidget())){if(auto* yes=question->button(QMessageBox::Yes))yes->click();else question->accept();}});
-                reconfirm->click();
-                if(!retained(d)||save->isEnabled()||!mail::children(root/"Local/草稿",false).empty()){d->reject();return;}
+            driver.scenario=doSave?"exchange-save":"exchange-cancel";
+            driveDraft(driver,[&](Dialog d){
+                fields.fill(driver,d);
+                driver.stage="Local交換";
+                replaceLocal(root,held);
+                draftWarning(driver,d,changedWarning());
+                fields.controls(d,false,false);
+                reconfirmDraft(driver,d,false);
+                fields.controls(d,false,false);
+                expect(mail::children(root/"Local/草稿",false).empty(),"交換先へ未保存");
+                driver.stage="元のLocalへ復旧";
                 fs::rename(root/"Local",root.parent_path()/"displaced");
                 fs::rename(held,root/"Local");
-                QTimer::singleShot(0,d,[]{if(auto* box=qobject_cast<QMessageBox*>(QApplication::activeModalWidget())){
-                    if(auto* yes=box->button(QMessageBox::Yes))yes->click();else box->accept();}});
-                reconfirm->click();
-                ok=retained(d)&&save->isEnabled()&&mail::children(root/"Local/草稿",false).size()==1&&mail::children(root.parent_path()/"displaced/草稿",false).empty();
-                if(doSave&&ok)save->click();else d->findChild<QPushButton*>("draftCancel")->click();
+                reconfirmDraft(driver,d,true);
+                fields.controls(d,true,false);
+                expect(mail::children(root/"Local/草稿",false).size()==1&&
+                       mail::children(root.parent_path()/"displaced/草稿",false).empty(),"再確認のみで追加なし");
+                finishDraft(d,doSave?"draftSave":"draftCancel");
             });
-            compose->trigger();
-            if(!ok||mail::children(root/"Local/草稿",false).size()!=(doSave?2u:1u))return false;
+            driver.stage="保存数・入力内容";
+            expect(mail::children(root/"Local/草稿",false).size()==(doSave?2u:1u),"保存時のみ1通追加");
             if(doSave){
                 int saved=0;
                 for(auto path:mail::children(root/"Local/草稿",false)){
                     const auto msg=mail::readDraft(path);
-                    saved+=msg.from=="sender@example.invalid"&&msg.to=="recipient@example.invalid"&&msg.body=="Keep all input"&&msg.attachments.size()==1;
+                    saved+=msg.from=="sender@example.invalid"&&msg.to=="recipient@example.invalid"&&
+                        msg.subject=="Retained synthetic input"&&msg.body=="Keep all input"&&msg.attachments.size()==1;
                 }
-                if(saved!=1)return false;
+                expect(saved==1,"5項目が一致する保存は1回のみ");
             }
+            driver.stage="再読込と再選択";
             fs::rename(root/"Local",held);
             fs::rename(root.parent_path()/"displaced",root/"Local");
-            // Button, F5 and mixed repeated refreshes must all retain the wait.
-            for(bool key:{false,false,true,true,false,true}){pressReload(key);if(!blockedActions())return false;}
-            restore();for(bool key:{true,false}){pressReload(key);if(!blockedActions())return false;}
+            for(bool key:{false,false,true,true,false,true}){pressReload(key);expect(blockedActions(driver),"交換先拒否");}
+            restore();for(bool key:{true,false}){pressReload(key);expect(blockedActions(driver),"復旧直後は再選択待ち");}
             fs::rename(root/"Local",held);pressReload(false);pressReload(true);
-            if(!directories.empty()||!blockedActions())return false;
-            fs::rename(held,root/"Local");pressReload(false);if(!blockedActions())return false;
-            struct stat rootMode{};if(::stat(root.c_str(),&rootMode)||::chmod(root.c_str(),0775))return false;
-            pressReload(false);const bool failedBlocked=blockedActions();
-            if(::chmod(root.c_str(),rootMode.st_mode&07777)||!failedBlocked)return false;
-            pressReload(true);if(!blockedActions())return false;
-            // Qt/programmatic selection changes are not a user's confirmation.
-            if(!automaticSelectionBlocked())return false;
-            if(!selectByInput(root/"Local/草稿",doSave)||!compose->isEnabled())return false;
+            expect(directories.empty()&&ui.folders->topLevelItemCount()==0&&blockedActions(driver),"空一覧は選択なし");
+            fs::rename(held,root/"Local");pressReload(false);expect(blockedActions(driver),"自動復帰禁止");
+            struct stat rootMode{};expect(!::stat(root.c_str(),&rootMode)&&!::chmod(root.c_str(),0775),"権限変更");
+            pressReload(false);const bool failedBlocked=blockedActions(driver);
+            expect(!::chmod(root.c_str(),rootMode.st_mode&07777)&&failedBlocked,"読込失敗で解除・権限復旧");
+            pressReload(true);expect(blockedActions(driver)&&automaticSelectionBlocked(driver),"自動シグナルで復帰しない");
+            expect(selectByInput(root/"Local/草稿",doSave)&&compose->isEnabled(),"本人による草稿選択");
             const auto reference=selectedAccount->reference();pressReload(false);pressReload(true);
-            if(!selectedAccount||!(selectedAccount->reference()==reference)||!compose->isEnabled())return false;
+            expect(selectedAccount&&selectedAccount->reference()==reference&&compose->isEnabled(),"再読込後も同一選択");
         }
         for(bool cancelUnknown:{true,false}){
-            bool uncertainRetained=false,confirmed=false,once=false;
+            driver.scenario=cancelUnknown?"uncertain-cancel":"uncertain-confirm";
             const auto beforeFiles=mail::children(root/"Local/草稿",false);
-            operationCheckpoint=[&](const char* stage){if(std::string_view(stage)=="after-rename"&&!once){once=true;throw std::runtime_error("synthetic sync boundary");}};
-            QTimer::singleShot(0,this,[&] {
-                auto* d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!d)return;
-                if(!fill(d)){d->reject();return;}
-                auto* save=d->findChild<QPushButton*>("draftSave");auto* result=d->findChild<QPushButton*>("draftConfirmResult");
-                auto* reconfirm=d->findChild<QPushButton*>("draftReconfirm");
-                QTimer::singleShot(0,d,[]{if(auto* warning=qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))warning->accept();});
-                save->click();
-                uncertainRetained=frozenInputs(d)&&!save->isEnabled()&&!reconfirm->isEnabled()&&result->isEnabled()&&mail::children(root/"Local/草稿",false).size()==beforeFiles.size()+1;
-                if(!uncertainRetained){d->reject();return;}
-                if(cancelUnknown){
-                    const auto files=mail::children(root/"Local/草稿",false);
-                    const auto newest=std::find_if(files.begin(),files.end(),[&](const auto& file){return std::find(beforeFiles.begin(),beforeFiles.end(),file)==beforeFiles.end();});
-                    if(newest==files.end()){d->reject();return;}
-                    const auto original=*newest,heldResult=root.parent_path()/"uncertain-result-held.eml";
-                    fs::rename(original,heldResult);
-                    confirmed=true;
-                    for(int retry=0;retry<2;++retry) {
-                        QTimer::singleShot(0,d,[]{if(auto* warning=qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))warning->accept();});
-                        result->click();
-                        confirmed=confirmed&&frozenInputs(d)&&!save->isEnabled()&&!reconfirm->isEnabled()&&result->isEnabled();
-                    }
-                    d->findChild<QPushButton*>("draftCancel")->click();
-                    fs::rename(heldResult,original);
-                }else {
-                    QTimer::singleShot(0,d,[]{if(auto* warning=qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))warning->accept();});
-                    result->click();confirmed=d->result()==QDialog::Accepted;
-                    if(!confirmed)d->findChild<QPushButton*>("draftCancel")->click();
-                }
+            bool once=false;
+            QScopedValueRollback<gg::registry::Checkpoint> injection(operationCheckpoint,[&](const char* stage){
+                if(std::string_view(stage)=="after-rename"&&!once){once=true;throw std::runtime_error("synthetic sync boundary");}
             });
-            compose->trigger();operationCheckpoint={};
-            if(!uncertainRetained||!confirmed||mail::children(root/"Local/草稿",false).size()!=beforeFiles.size()+1)return false;
+            driveDraft(driver,[&](Dialog d){
+                fields.fill(driver,d);
+                draftWarning(driver,d,uncertainWarning());
+                fields.checkFrozen(d);
+                const auto files=mail::children(root/"Local/草稿",false);
+                expect(once&&files.size()==beforeFiles.size()+1,"rename後の注入、1通のみ");
+                if(cancelUnknown){
+                    const auto newest=std::find_if(files.begin(),files.end(),[&](const auto& file){return std::find(beforeFiles.begin(),beforeFiles.end(),file)==beforeFiles.end();});
+                    expect(newest!=files.end(),"新規草稿を特定");
+                    const auto original=*newest,heldResult=root.parent_path()/"uncertain-result-held.eml";
+                    driver.stage="結果不明の草稿退避";
+                    fs::rename(original,heldResult);
+                    for(int retry=0;retry<2;++retry) {
+                        draftWarning(driver,d,tr("保存結果をまだ確認できません。入力内容を保持しています。重複を防ぐため再保存を停止しています。"),"draftConfirmResult");
+                        fields.checkFrozen(d);
+                    }
+                    finishDraft(d,"draftCancel");
+                    fs::rename(heldResult,original);
+                }else finishDraft(d,"draftConfirmResult");
+            });
+            driver.stage="結果不明時の重複防止";
             const auto files=mail::children(root/"Local/草稿",false);
+            expect(files.size()==beforeFiles.size()+1,"追加は1通のみ");
             const auto newest=std::find_if(files.begin(),files.end(),[&](const auto& file){return std::find(beforeFiles.begin(),beforeFiles.end(),file)==beforeFiles.end();});
-            if(newest==files.end())return false;
+            expect(newest!=files.end(),"新規草稿を特定");
             const auto original=mail::readDraft(*newest);
-            if(original.subject!="Retained synthetic input"||original.body!="Keep all input"||original.attachments.size()!=1)return false;
+            expect(original.subject=="Retained synthetic input"&&original.body=="Keep all input"&&original.attachments.size()==1,"草稿の再読込");
         }
         std::cout<<"UI recovery locale="<<code.toStdString()<<" repeatedReload=13x2 explicitSelection=mouse+keyboard retained=5fields cancelAdded=0 retryAdded=1 uncertainConfirmed=1 uncertainUnavailable=blocked+cancel frozen=4editors+attachment keyAndTextInsertion=blocked copySelection=available\n";
-        return mail::children(root/"Local/草稿",false).size()==4&&ui.messages->rowCount()==4&&
-            language("fr-FR")=="ja"&&language("zh-Hans-CN")=="zh"&&language("en_US")=="en"&&g8(code)&&checkReview03(code)&&
-            checkReview04Rules(code)&&checkReview04Drafts(code);
+        expect(mail::children(root/"Local/草稿",false).size()==4&&ui.messages->rowCount()==4&&
+               language("fr-FR")=="ja"&&language("zh-Hans-CN")=="zh"&&language("en_US")=="en","草稿4通・言語判定");
+    }
+    static void replaceLocal(const fs::path& data,const fs::path& held) {
+        fs::rename(data/"Local",held);mail::makeFolder(data/"Local");
+        for(const auto& name:mail::topNames)if(name!="User")mail::makeFolder(data/"Local"/name);
     }
 
-    bool checkReview04Rules(const QString& code) {
+    static void cancelRuleDialog(Dialog dialog) {
+        expect(dialog&&dialog.data()==QApplication::activeModalWidget(),"ルール画面が表示中");
+        for(auto* box:dialog->findChildren<QDialogButtonBox*>())for(auto* button:box->buttons()){
+            if(box->buttonRole(button)==QDialogButtonBox::RejectRole&&button->isVisible()){
+                click(button,"ルール取消");
+                expect(dialog&&!dialog->isVisible()&&dialog->result()==QDialog::Rejected,"ルール取消完了");
+                return;
+            }
+        }
+        expect(false,"ルール取消ボタン","必要部品なし");
+    }
+    void checkReview04Rules(const QString& code,UiDriver& driver) {
         auto tree=[](const fs::path& path) {
             std::map<std::string,std::string> result;
             if(fs::exists(path))for(const auto& entry:fs::recursive_directory_iterator(path))
@@ -988,330 +1284,251 @@ public:
                     mail::draft_detail::readFile(entry.path(),128*1024*1024);
             return result;
         };
-        auto cancel=[](QDialog* dialog) {
-            for(auto* box:dialog->findChildren<QDialogButtonBox*>())for(auto* button:box->buttons())
-                if(box->buttonRole(button)==QDialogButtonBox::RejectRole){button->click();return true;}
-            dialog->reject();return false;
-        };
         for(const auto* scenario:{"normal","external","exchange","internal-failure","folder-cancel","owned-exchange"}) {
+            driver.scenario=QString("review04-rules-%1").arg(scenario);
+            driver.stage="初期選択";
             const auto data=root.parent_path()/(std::string("review04-rules-")+scenario)/"mail";
             mail::makeFolder(data.parent_path());gg::migration2::create(data,data.parent_path()/"config/gg-mail-v2");
             auto storage=std::make_shared<gg::registry::StorageLocator>(data,data.parent_path()/"config/gg-mail-v2");
             if(std::string_view(scenario)=="exchange"){gg::Account setup(data/"Local",storage);setup.save(setup.book());}
             auto probe=std::make_unique<Window>(data,true,storage,now);probe->show();QApplication::processEvents();
-            if(!probe->selectByInput(data/"Local/受信")||probe->ui.messages->rowCount()!=1)return false;
+            expect(probe->selectByInput(data/"Local/受信")&&probe->inboxReady(),"受信1通を選択");
             const auto base=probe->selectedAccount->base;
             const bool external=std::string_view(scenario)=="external"||std::string_view(scenario)=="exchange"||std::string_view(scenario)=="owned-exchange";
             const bool internal=std::string_view(scenario)=="internal-failure"||std::string_view(scenario)=="owned-exchange";
-            bool injected=false,folderCreated=false,timerFailed=false;std::map<std::string,std::string> foreign;
+            bool injected=false,folderCreated=false;std::map<std::string,std::string> foreign;
             auto exchange=[&] {
                 if(fs::exists(base))fs::rename(base,base.parent_path()/"held-base");
                 fs::create_directories(base);QFile marker(display(base/"marker.txt"));
-                mail::ensure(marker.open(QIODevice::WriteOnly)&&marker.write("Synthetic marker")==16);marker.close();foreign=tree(base);
+                expect(marker.open(QIODevice::WriteOnly)&&marker.write("Synthetic marker")==16&&marker.flush(),"交換先の印作成");
+                marker.close();foreign=tree(base);
+                expect(foreign.contains("marker.txt"),"交換先の印が存在");
             };
-            if(internal)probe->operationCheckpoint=[&](const char* stage) {
-                if(injected||std::string_view(stage)!="after-lock")return;
-                injected=true;if(external)exchange();throw gg::registry::Error(gg::registry::Code::Io);
-            };
+            QScopedValueRollback<gg::registry::Checkpoint> injection(probe->operationCheckpoint);
+            if(internal)probe->operationCheckpoint=driver.inject([&](std::string_view stage) {
+                if(injected||stage!="after-lock")return false;
+                if(external)exchange();
+                injected=true;return true;
+            });
             const int rounds=std::string_view(scenario)=="normal"?2:1;
             for(int round=0;round<rounds;++round) {
-                bool dialogSeen=false;int warnings=0;
-                QTimer warningsTimer;
-                connect(&warningsTimer,&QTimer::timeout,probe.get(),[&] {
-                    if(auto* warning=qobject_cast<QMessageBox*>(QApplication::activeModalWidget())){++warnings;warning->accept();}
-                });
-                warningsTimer.start(0);
-                QTimer::singleShot(0,&warningsTimer,[&] {
-                    QPointer<QDialog> dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
-                    if(!dialog||dialog->objectName()!="ruleManager"){timerFailed=true;if(dialog)dialog->reject();return;}
-                    dialogSeen=true;
-                    try {
-                        if(external&&!internal){exchange();injected=true;}
-                        if(std::string_view(scenario)=="folder-cancel") {
-                            auto* add=dialog->findChild<QPushButton*>("addRule");
-                            if(!add||!add->isEnabled()){timerFailed=true;dialog->reject();return;}
-                            QTimer::singleShot(0,&warningsTimer,[&] {
-                                QPointer<QDialog> editor=qobject_cast<QDialog*>(QApplication::activeModalWidget());
-                                if(!editor||editor->objectName()!="ruleEditor"){timerFailed=true;if(editor)editor->reject();return;}
-                                try {
-                                    auto* action=editor->findChild<QComboBox*>("actionType");
-                                    if(!action||action->findData("move")<0){timerFailed=true;editor->reject();return;}
-                                    action->setCurrentIndex(action->findData("move"));
-                                    auto* folders=editor->findChild<QComboBox*>("actionValue");
-                                    if(!folders||folders->findData("受信")<0){timerFailed=true;editor->reject();return;}
-                                    folders->setCurrentIndex(folders->findData("受信"));
-                                    auto* create=editor->findChild<QPushButton*>("newFolder");
-                                    if(!create||!create->isEnabled()){timerFailed=true;editor->reject();return;}
-                                    QTimer::singleShot(0,&warningsTimer,[&] {
-                                        QPointer<QDialog> active=qobject_cast<QDialog*>(QApplication::activeModalWidget());
-                                        try{
-                                            if(auto* name=qobject_cast<QInputDialog*>(active.data())){
-                                                name->setTextValue("CreatedThenCancelled");
-                                                for(auto* box:name->findChildren<QDialogButtonBox*>()){
-                                                    auto* ok=box->button(QDialogButtonBox::Ok);
-                                                    if(ok&&ok->isEnabled()){ok->click();return;}
-                                                }
-                                            }
-                                        }catch(...){timerFailed=true;}
-                                        timerFailed=true;if(active)active->reject();
+                driver.scenario=QString("review04-rules-%1-%2").arg(scenario).arg(round+1);
+                int warnings=0;
+                QPointer<QAction> manage=probe->findChild<QAction*>("manageRules");
+                expect(manage&&manage->isEnabled(),"ルール管理操作可能");
+                driver.drive(probe.get(),"ルール管理",[&]{manage->trigger();},[&](Dialog dialog,int step){
+                    if(step==1){
+                        message(dialog,"GG-Mail",tr("処理できません。入力ファイル、設定、フォルダの変更やアクセス権を確認し、再読み込みしてください。"));
+                        ++warnings;
+                        return;
+                    }
+                    expect(dialog->objectName()=="ruleManager","ルール管理画面");
+                    if(external&&!internal){exchange();injected=true;}
+                    if(std::string_view(scenario)=="folder-cancel") {
+                        driver.drive(dialog,"ルール追加",[&]{click(child<QPushButton>(dialog,"addRule"),"addRule");},
+                            [&](Dialog editor,int){
+                                expect(editor->objectName()=="ruleEditor","ルール編集画面");
+                                auto action=child<QComboBox>(editor,"actionType");
+                                expect(action->isEnabled()&&action->findData("move")>=0,"移動操作");
+                                action->setCurrentIndex(action->findData("move"));
+                                auto folders=child<QComboBox>(editor,"actionValue");
+                                expect(folders->isEnabled()&&folders->findData("受信")>=0,"移動先の受信");
+                                folders->setCurrentIndex(folders->findData("受信"));
+                                driver.drive(editor,"フォルダ作成",[&]{click(child<QPushButton>(editor,"newFolder"),"newFolder");},
+                                    [&](Dialog active,int){
+                                        QPointer<QInputDialog> name=qobject_cast<QInputDialog*>(active.data());
+                                        expect(name&&name->inputMode()==QInputDialog::TextInput&&
+                                               name->windowTitle()==QCoreApplication::translate("Filters","新しいフォルダ"),"フォルダ名の入力画面");
+                                        name->setTextValue("CreatedThenCancelled");
+                                        expect(name&&name->textValue()=="CreatedThenCancelled","合成フォルダ名");
+                                        auto* box=name->findChild<QDialogButtonBox*>();
+                                        expect(box!=nullptr,"フォルダ名の確認ボタン");
+                                        click(box->button(QDialogButtonBox::Ok),"フォルダ名確定");
                                     });
-                                    create->click();
-                                    if(timerFailed||!editor||!probe->selectedAccount){timerFailed=true;if(editor)editor->reject();return;}
-                                    folderCreated=probe->selectedAccount->folders().contains("受信/CreatedThenCancelled");
-                                    if(!cancel(editor))timerFailed=true;
-                                }catch(...){timerFailed=true;if(editor)editor->reject();}
+                                expect(probe->selectedAccount&&probe->selectedAccount->folders().contains("受信/CreatedThenCancelled"),"取消前のフォルダ作成");
+                                folderCreated=true;
+                                cancelRuleDialog(editor);
                             });
-                            add->click();
-                            if(timerFailed||!dialog){timerFailed=true;if(dialog)dialog->reject();return;}
-                            if(!cancel(dialog))timerFailed=true;
-                        }else{
-                            auto* save=dialog->findChild<QPushButton*>("saveRules");
-                            if(!save||!save->isEnabled()){timerFailed=true;dialog->reject();return;}
-                            save->click();
-                        }
-                    }catch(...){timerFailed=true;if(dialog)dialog->reject();}
-                });
-                auto* manage=probe->findChild<QAction*>("manageRules");
-                if(!manage||!manage->isEnabled())return false;
-                manage->trigger();warningsTimer.stop();
-                if(timerFailed||!dialogSeen)return false;
+                        cancelRuleDialog(dialog);
+                    }else{
+                        click(child<QPushButton>(dialog,"saveRules"),"saveRules");
+                        expect(dialog&&!dialog->isVisible()&&dialog->result()==QDialog::Accepted,"ルール保存を選択");
+                    }
+                },external||internal?2:1);
+                driver.stage="保存後の選択と書込み先";
                 const bool selected=probe->folder>=0&&probe->directories.at(probe->folder).path==data/"Local/受信";
                 const bool preserved=external&&tree(base)==foreign;
                 if(external) {
-                    if(!injected||!preserved||selected||probe->compose->isEnabled()||!probe->blockedActions())return false;
-                    probe->pressReload(false);probe->pressReload(true);if(!probe->blockedActions())return false;
-                    if(probe->ui.folders->topLevelItemCount()!=0||!probe->directories.empty())return false;
-                    if(!probe->blockedActions()||probe->selectByInput(data/"Local/受信",true)||
-                       !probe->blockedActions()||tree(base)!=foreign)return false;
+                    expect(injected&&preserved&&!selected&&!probe->compose->isEnabled()&&probe->blockedActions(driver),"交換拒否・外部不変");
+                    probe->pressReload(false);probe->pressReload(true);
+                    expect(probe->blockedActions(driver)&&probe->ui.folders->topLevelItemCount()==0&&probe->directories.empty(),"再読込後は空一覧");
+                    expect(probe->blockedActions(driver)&&!probe->selectByInput(data/"Local/受信",true,true)&&
+                           probe->blockedActions(driver)&&tree(base)==foreign,"空一覧を選択不可・交換先不変");
                     const auto retained=base.parent_path()/"retained-foreign";
                     fs::rename(base,retained);
                     fs::rename(base.parent_path()/"held-base",base);probe->pressReload(true);
-                    if(!probe->blockedActions()||!probe->automaticSelectionBlocked())return false;
-                    if(!probe->selectByInput(data/"Local/受信",true)||probe->ui.messages->rowCount()!=1||
-                       !probe->selectedAccount||probe->selectedAccount->base!=base||probe->batch.errors||
-                       !probe->compose->isEnabled()||!probe->ui.compose->isEnabled()||
-                       probe->ui.body->toPlainText().isEmpty()||tree(retained)!=foreign)return false;
+                    expect(probe->blockedActions(driver)&&probe->automaticSelectionBlocked(driver),"自動復帰禁止");
+                    expect(probe->selectByInput(data/"Local/受信",true)&&probe->inboxReady()&&
+                           probe->selectedAccount->base==base&&tree(retained)==foreign,"明示再選択で受信1通・本文・草稿操作、交換先不変");
                     probe->filters->aboutToShow();
-                    if(!manage->isEnabled())return false;
+                    expect(manage&&manage->isEnabled(),"再選択後にルール管理可能");
                 }else {
-                    if(!selected||!probe->selectedAccount||probe->ui.messages->rowCount()!=1||probe->batch.errors||probe->ui.body->toPlainText().isEmpty()||!probe->compose->isEnabled())return false;
-                    if(probe->ui.statusbar->currentMessage()==tr("選択していた保存先が変更されました。一覧で保存先を選び直してください。"))return false;
-                    if(std::string_view(scenario)=="normal"&&(warnings||probe->selectedAccount->history().isEmpty()))return false;
-                    if(internal&&(!injected||warnings!=1||!probe->selectedAccount->history().isEmpty()))return false;
-                    if(std::string_view(scenario)=="folder-cancel"&&(!folderCreated||warnings||!probe->selectedAccount->history().isEmpty()))return false;
+                    expect(selected&&probe->inboxReady(),"同一保存先の選択と受信1通を維持");
+                    expect(probe->ui.statusbar->currentMessage()!=tr("選択していた保存先が変更されました。一覧で保存先を選び直してください。"),"誤った変更通知なし");
+                    if(std::string_view(scenario)=="normal")expect(!warnings&&!probe->selectedAccount->history().isEmpty(),"正常保存・履歴あり");
+                    if(internal)expect(injected&&warnings==1&&probe->selectedAccount->history().isEmpty(),"注入失敗の警告1件・履歴なし");
+                    if(std::string_view(scenario)=="folder-cancel")expect(folderCreated&&!warnings&&probe->selectedAccount->history().isEmpty(),"フォルダ作成後取消・履歴なし");
                 }
                 std::cout<<"REVIEW04 UI locale="<<code.toStdString()<<" rules="<<scenario<<" round="<<round+1<<" preserved-selection="<<(!external&&selected)
                     <<" inbox="<<probe->ui.messages->rowCount()<<" body="<<!probe->ui.body->toPlainText().isEmpty()<<" compose="<<probe->compose->isEnabled()
                     <<" warnings="<<warnings<<" foreignUnchanged="<<preserved<<" auto-return="<<(external?"blocked":"same-target")<<"\n";
             }
-            probe->operationCheckpoint={};
         }
-        return true;
     }
-
-    bool checkReview03(const QString& code) {
-        auto fixture=[&](const std::string& name) {
-            const auto data=root.parent_path()/("review03-ui-"+name)/"MailData";
-            mail::makeFolder(data.parent_path());
-            gg::migration2::create(data,data.parent_path()/"config/gg-mail-v2");
-            auto storage=std::make_shared<gg::registry::StorageLocator>(data,data.parent_path()/"config/gg-mail-v2");
-            auto window=std::make_unique<Window>(data,true,std::move(storage),now);
-            window->show();QApplication::processEvents();return window;
-        };
-        auto dismiss=[] {if(auto* warning=qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))warning->accept();};
-        const auto attachment=root.parent_path()/"synthetic-attachment.txt";
-        auto fill=[&](QDialog* dialog) {
-            dialog->findChild<QLineEdit*>("draftFrom")->setText("sender@example.invalid");
-            dialog->findChild<QLineEdit*>("draftTo")->setText("recipient@example.invalid");
-            dialog->findChild<QLineEdit*>("draftSubject")->setText("Review03 synthetic subject");
-            dialog->findChild<QPlainTextEdit*>("draftBody")->setPlainText("Review03 synthetic body");
-            QTimer::singleShot(0,dialog,[&] {if(auto* chooser=qobject_cast<QFileDialog*>(QApplication::activeModalWidget())) {
-                chooser->selectFile(display(attachment));QMetaObject::invokeMethod(chooser,"accept");}});
-            dialog->findChild<QPushButton*>("draftAttachment")->click();
-        };
-        auto retained=[](QDialog* dialog) {return dialog->findChild<QLineEdit*>("draftFrom")->text()=="sender@example.invalid"&&
-            dialog->findChild<QLineEdit*>("draftTo")->text()=="recipient@example.invalid"&&
-            dialog->findChild<QLineEdit*>("draftSubject")->text()=="Review03 synthetic subject"&&
-            dialog->findChild<QPlainTextEdit*>("draftBody")->toPlainText()=="Review03 synthetic body"&&
-            dialog->findChild<QPushButton*>("draftAttachment")->text().contains("synthetic-attachment.txt");};
+    std::unique_ptr<Window> draftFixture(UiDriver& driver,const std::string& name) {
+        driver.scenario=text(name);
+        driver.stage="合成データ準備";
+        const auto data=root.parent_path()/name/"MailData";
+        mail::makeFolder(data.parent_path());
+        gg::migration2::create(data,data.parent_path()/"config/gg-mail-v2");
+        auto storage=std::make_shared<gg::registry::StorageLocator>(data,data.parent_path()/"config/gg-mail-v2");
+        auto window=std::make_unique<Window>(data,true,std::move(storage),now);
+        window->show();QApplication::processEvents();
+        expect(window->selectedAccount&&window->compose->isEnabled(),"初期選択・草稿操作");
+        return window;
+    }
+    void checkReview03(const QString& code,UiDriver& driver) {
+        auto fixture=[&](const std::string& name){return draftFixture(driver,"review03-ui-"+name);};
+        const DraftFields fields{"Review03 synthetic subject","Review03 synthetic body",root.parent_path()/"synthetic-attachment.txt"};
         auto emls=[](const fs::path& data) {return fs::exists(data/"Local/草稿")?mail::children(data/"Local/草稿",false).size():std::size_t(0);};
         for(const auto& scenario:{"invalid","internal","exchange"}) {
             auto probe=fixture(scenario);
             const auto base=probe->selectedAccount->base;
-            if(!fs::exists(base)||emls(probe->root))return false;
+            expect(fs::exists(base)&&!emls(probe->root),"初期保存先と草稿0通");
             const auto baseTime=fs::last_write_time(base);
-            bool fired=false,preserved=false;
-            if(std::string_view(scenario)!="invalid")probe->operationCheckpoint=[&](const char* stage) {
-                if(fired||std::string_view(stage)!="after-lock")return;
-                fired=true;
-                if(std::string_view(scenario)=="exchange") {
-                    fs::rename(probe->root/"Local",probe->root.parent_path()/"original-local");mail::makeFolder(probe->root/"Local");
-                    for(const auto& name:mail::topNames)if(name!="User")mail::makeFolder(probe->root/"Local"/name);
-                }
-                throw gg::registry::Error(gg::registry::Code::Io);
-            };
-            QTimer::singleShot(0,probe.get(),[&] {
-                auto* d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!d)return;
-                fill(d);if(std::string_view(scenario)=="invalid")d->findChild<QLineEdit*>("draftTo")->setText("badaddress");
-                QTimer::singleShot(0,d,dismiss);d->findChild<QPushButton*>("draftSave")->click();
-                preserved=d->findChild<QLineEdit*>("draftSubject")->text()=="Review03 synthetic subject"&&
-                    d->findChild<QPlainTextEdit*>("draftBody")->toPlainText()=="Review03 synthetic body";
-                d->findChild<QPushButton*>("draftCancel")->click();
+            const bool invalid=std::string_view(scenario)=="invalid",exchange=std::string_view(scenario)=="exchange";
+            bool fired=false;
+            QScopedValueRollback<gg::registry::Checkpoint> injection(probe->operationCheckpoint);
+            if(!invalid)probe->operationCheckpoint=driver.inject([&](std::string_view stage){
+                if(fired||stage!="after-lock")return false;
+                if(exchange)replaceLocal(probe->root,probe->root.parent_path()/"original-local");
+                fired=true;return true;
             });
-            probe->compose->trigger();probe->operationCheckpoint={};
-            if(!preserved||emls(probe->root))return false;
-            const bool chosen=probe->selectByInput(probe->root/"Local/受信");
-            if(std::string_view(scenario)=="exchange") {
-                if(chosen||probe->compose->isEnabled())return false;
-            }else if(!chosen||probe->ui.messages->rowCount()!=1||probe->batch.errors||!probe->compose->isEnabled()||
-                (std::string_view(scenario)=="invalid"&&fs::last_write_time(base)!=baseTime))return false;
+            probe->driveDraft(driver,[&](Dialog d){
+                fields.fill(driver,d);
+                if(invalid)child<QLineEdit>(d,"draftTo")->setText("badaddress");
+                draftWarning(driver,d,invalid?tr("アドレス、本文（1 MiBまで）、添付、フォルダの権限と空き容量を確認してください。"):preparationWarning());
+                expect(fired==!invalid,"意図したafter-lock注入のみ発生");
+                fields.verify(d,invalid);
+                finishDraft(d,"draftCancel");
+            });
+            driver.stage="取消後の選択";
+            expect(!emls(probe->root),"失敗時に追加なし");
+            const bool chosen=probe->selectByInput(probe->root/"Local/受信",false,exchange);
+            if(exchange)expect(!chosen&&!probe->compose->isEnabled(),"交換先拒否");
+            else expect(chosen&&probe->inboxReady()&&(!invalid||fs::last_write_time(base)==baseTime),"正常先を選択可能・不正入力では不変");
             std::cout<<"REVIEW03 UI locale="<<code.toStdString()<<" item=5 scenario="<<scenario<<" inbox="<<probe->ui.messages->rowCount()<<
                 " errors="<<probe->batch.errors<<" compose="<<probe->compose->isEnabled()<<" added="<<emls(probe->root)<<" ownedBase="<<fs::exists(base)<<"\n";
         }
         for(bool key:{false,true}) {
             auto probe=fixture(key?"reload-key":"reload-button");
             const auto held=probe->root.parent_path()/"original-local";
-            fs::rename(probe->root/"Local",held);mail::makeFolder(probe->root/"Local");
-            for(const auto& name:mail::topNames)if(name!="User")mail::makeFolder(probe->root/"Local"/name);
+            replaceLocal(probe->root,held);
             probe->pressReload(key);
-            if(!probe->blockedActions()||probe->selectByInput(probe->root/"Local/受信",key))return false;
+            expect(probe->blockedActions(driver)&&!probe->selectByInput(probe->root/"Local/受信",key,true),"再読込で交換先拒否");
             fs::rename(probe->root/"Local",probe->root.parent_path()/"foreign");
             fs::rename(held,probe->root/"Local");probe->pressReload(key);
-            if(!probe->blockedActions()||!probe->selectByInput(probe->root/"Local/受信",key)||
-                probe->ui.messages->rowCount()!=1||probe->batch.errors||!probe->compose->isEnabled())return false;
+            expect(probe->blockedActions(driver)&&probe->selectByInput(probe->root/"Local/受信",key)&&probe->inboxReady(),"本人の再選択で受信・本文・草稿操作");
             std::cout<<"REVIEW03 UI locale="<<code.toStdString()<<" item=7 reloads=1 input="<<(key?"key":"mouse")<<" inbox=1 errors=0 compose=1\n";
         }
         for(const auto* phase:{"base","draft"})for(const auto* action:{"retry","cancel","continued","exchange"}) {
             auto probe=fixture(std::string("prepare-")+phase+"-"+action);
             if(std::string_view(phase)=="draft") {
                 probe->pressReload(false);
-                if(!probe->selectByInput(probe->root/"Local/受信"))return false;
+                expect(probe->selectByInput(probe->root/"Local/受信"),"草稿準備対象を選択");
             }
-            bool failed=false,controls=false,recovered=false,message=false;
-            probe->operationCheckpoint=[&](const char* stage) {
+            const bool retry=std::string_view(action)=="retry",cancel=std::string_view(action)=="cancel";
+            const bool continued=std::string_view(action)=="continued";
+            bool failed=false,resync=false;
+            QScopedValueRollback<gg::registry::Checkpoint> injection(probe->operationCheckpoint,driver.inject([&](std::string_view stage) {
+                expect(bool(probe->selectedAccount),"注入対象の選択");
                 const bool target=std::string_view(phase)=="base"?
-                    std::string_view(stage)=="before-preparation-sync"&&fs::exists(probe->selectedAccount->base):
-                    std::string_view(stage)=="before-draft-directory-sync";
-                if(target&&!failed){failed=true;throw gg::registry::Error(gg::registry::Code::Io);}
-                if(std::string_view(action)=="continued"&&std::string_view(stage)=="before-preparation-resync")
-                    throw gg::registry::Error(gg::registry::Code::Io);
-            };
-            QTimer::singleShot(0,probe.get(),[&] {
-                auto* d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!d)return;
-                fill(d);
-                QTimer::singleShot(0,d,[&] {if(auto* warning=qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
-                    message=warning->text()==tr("保存先の準備中に失敗しました。草稿はまだ作成していません。入力内容を保持しています。「保存先を再確認」で同じ対象を確認して同期を完了してください。");warning->accept();}});
-                auto* save=d->findChild<QPushButton*>("draftSave");auto* reconfirm=d->findChild<QPushButton*>("draftReconfirm");
-                auto* result=d->findChild<QPushButton*>("draftConfirmResult");
-                save->click();
-                controls=failed&&message&&retained(d)&&!save->isEnabled()&&reconfirm->isEnabled()&&!result->isEnabled()&&
-                    !d->findChild<QLineEdit*>("draftSubject")->isReadOnly()&&d->findChild<QPushButton*>("draftAttachment")->isEnabled()&&!emls(probe->root);
-                if(!controls){d->findChild<QPushButton*>("draftCancel")->click();return;}
-                if(std::string_view(action)=="cancel"){recovered=true;d->findChild<QPushButton*>("draftCancel")->click();return;}
-                if(std::string_view(action)=="exchange") {
-                    fs::rename(probe->root/"Local",probe->root.parent_path()/"original-local");mail::makeFolder(probe->root/"Local");
-                    for(const auto& name:mail::topNames)if(name!="User")mail::makeFolder(probe->root/"Local"/name);
-                }
-                QTimer::singleShot(0,d,[&] {if(auto* message=qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
-                    if(message->standardButtons().testFlag(QMessageBox::Yes))message->button(QMessageBox::Yes)->click();else message->accept();}});
-                reconfirm->click();
-                if(std::string_view(action)=="retry") {
-                    recovered=retained(d)&&save->isEnabled()&&!result->isEnabled()&&!emls(probe->root);
-                    if(recovered){QTimer::singleShot(0,d,dismiss);save->click();
-                        recovered=d->result()==QDialog::Accepted;if(!recovered)d->findChild<QPushButton*>("draftCancel")->click();return;}
-                }else recovered=retained(d)&&!save->isEnabled()&&reconfirm->isEnabled()&&!result->isEnabled()&&!emls(probe->root);
-                d->findChild<QPushButton*>("draftCancel")->click();
+                    stage=="before-preparation-sync"&&fs::exists(probe->selectedAccount->base):stage=="before-draft-directory-sync";
+                if(target&&!failed){failed=true;return true;}
+                if(continued&&stage=="before-preparation-resync"){resync=true;return true;}
+                return false;
+            }));
+            probe->driveDraft(driver,[&](Dialog d){
+                fields.fill(driver,d);
+                draftWarning(driver,d,preparationWarning());
+                fields.controls(d,false,false);
+                expect(failed&&!emls(probe->root),"初回注入・追加なし");
+                if(cancel){finishDraft(d,"draftCancel");return;}
+                if(std::string_view(action)=="exchange")replaceLocal(probe->root,probe->root.parent_path()/"original-local");
+                probe->reconfirmDraft(driver,d,retry);
+                fields.controls(d,retry,false);
+                expect(resync==continued&&!emls(probe->root),"再同期失敗の到達・再確認のみで追加なし");
+                finishDraft(d,retry?"draftSave":"draftCancel");
             });
-            probe->compose->trigger();probe->operationCheckpoint={};
-            const auto expected=std::string_view(action)=="retry"?1u:0u;
-            if(!controls||!recovered||emls(probe->root)!=expected)return false;
-            if(std::string_view(action)=="cancel"&&(!probe->selectByInput(probe->root/"Local/受信")||
-                probe->ui.messages->rowCount()!=1||probe->batch.errors||!probe->compose->isEnabled()))return false;
+            driver.stage="再試行の追加数";
+            expect(emls(probe->root)==(retry?1u:0u),"明示保存時のみ追加");
+            if(cancel)expect(probe->selectByInput(probe->root/"Local/受信")&&probe->inboxReady(),"取消後の受信選択");
             std::cout<<"REVIEW03 UI locale="<<code.toStdString()<<" item=6 phase="<<phase<<" action="<<action<<
                 " failedAdded=0 reconfirmAdded=0 finalAdded="<<emls(probe->root)<<" retained=5 controls=actionable\n";
         }
         for(const auto* scenario:{"precommit","post-sync","post-exchange"}) {
             auto probe=fixture(std::string("uncertain-")+scenario);
-            bool injected=false,checked=false,frozen=false;
+            bool injected=false;
+            const bool precommit=std::string_view(scenario)=="precommit",exchange=std::string_view(scenario)=="post-exchange";
             const auto held=probe->root.parent_path()/"original-draft.eml";
             fs::path foreignFile;struct stat foreignIdentity{};std::string foreignContent;
-            probe->operationCheckpoint=[&](const char* stage) {
-                const std::string_view expected=std::string_view(scenario)=="precommit"?"before-rename":
-                    std::string_view(scenario)=="post-sync"?"before-dir-sync":"after-rename";
-                if(injected||std::string_view(stage)!=expected)return;
-                injected=true;
-                if(std::string_view(scenario)=="post-exchange") {
+            QScopedValueRollback<gg::registry::Checkpoint> injection(probe->operationCheckpoint,driver.inject([&](std::string_view stage) {
+                const std::string_view expected=precommit?"before-rename":exchange?"after-rename":"before-dir-sync";
+                if(injected||stage!=expected)return false;
+                if(exchange) {
                     const auto files=mail::children(probe->root/"Local/草稿",false);
-                    mail::ensure(files.size()==1);fs::rename(files.front(),held);fs::copy_file(held,files.front());
-                    mail::ensure(!::chmod(files.front().c_str(),0600));
-                    foreignFile=files.front();mail::ensure(!::stat(foreignFile.c_str(),&foreignIdentity));
+                    expect(files.size()==1,"公開された1通を交換");
+                    fs::rename(files.front(),held);
+                    expect(fs::copy_file(held,files.front())&&!::chmod(files.front().c_str(),0600),"交換先ファイル準備");
+                    foreignFile=files.front();expect(!::stat(foreignFile.c_str(),&foreignIdentity),"交換先の実体記録");
                     foreignContent=mail::draft_detail::readFile(foreignFile,1024*1024);
                 }
-                throw gg::registry::Error(gg::registry::Code::Uncertain);
-            };
-            QTimer::singleShot(0,probe.get(),[&] {
-                auto* d=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!d)return;fill(d);
-                auto* save=d->findChild<QPushButton*>("draftSave");auto* reconfirm=d->findChild<QPushButton*>("draftReconfirm");
-                auto* result=d->findChild<QPushButton*>("draftConfirmResult");
-                QTimer::singleShot(0,d,dismiss);save->click();
-                if(std::string_view(scenario)=="precommit") {
-                    // The storage layer proves that publication never began.
-                    // Its preparation recovery path remains editable and must
-                    // not direct the user to an unavailable result check.
-                    frozen=injected&&retained(d)&&!save->isEnabled()&&reconfirm->isEnabled()&&!result->isEnabled()&&
-                        !d->findChild<QLineEdit*>("draftSubject")->isReadOnly()&&!d->findChild<QPlainTextEdit*>("draftBody")->isReadOnly()&&
-                        d->findChild<QPushButton*>("draftAttachment")->isEnabled()&&!emls(probe->root);
-                    if(!frozen){d->findChild<QPushButton*>("draftCancel")->click();return;}
-                    QTimer::singleShot(0,d,[] {if(auto* question=qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))
-                        question->button(QMessageBox::Yes)->click();});
-                    reconfirm->click();
-                    checked=retained(d)&&save->isEnabled()&&!result->isEnabled()&&!emls(probe->root);
-                    if(checked){probe->operationCheckpoint={};QTimer::singleShot(0,d,dismiss);save->click();
-                        checked=d->result()==QDialog::Accepted;if(!checked)d->findChild<QPushButton*>("draftCancel")->click();return;}
-                    d->findChild<QPushButton*>("draftCancel")->click();return;
+                injected=true;return true;
+            },gg::registry::Code::Uncertain));
+            probe->driveDraft(driver,[&](Dialog d){
+                fields.fill(driver,d);
+                draftWarning(driver,d,precommit?preparationWarning():uncertainWarning());
+                expect(injected,"所定の障害注入に到達");
+                fields.controls(d,false,!precommit);
+                if(precommit){
+                    expect(!emls(probe->root),"公開前は未保存");
+                    probe->reconfirmDraft(driver,d,true);
+                    fields.controls(d,true,false);
+                    expect(!emls(probe->root),"再確認だけでは未保存");
+                    probe->operationCheckpoint={};
+                    finishDraft(d,"draftSave");
+                }else if(!exchange)finishDraft(d,"draftConfirmResult");
+                else{
+                    draftWarning(driver,d,tr("保存結果をまだ確認できません。入力内容を保持しています。重複を防ぐため再保存を停止しています。"),"draftConfirmResult");
+                    fields.controls(d,false,true);
+                    expect(fs::exists(held),"結果確認で原本を保持");
+                    finishDraft(d,"draftCancel");
                 }
-                frozen=injected&&retained(d)&&!save->isEnabled()&&!reconfirm->isEnabled()&&result->isEnabled()&&
-                    d->findChild<QLineEdit*>("draftFrom")->isReadOnly()&&d->findChild<QLineEdit*>("draftTo")->isReadOnly()&&
-                    d->findChild<QLineEdit*>("draftSubject")->isReadOnly()&&d->findChild<QPlainTextEdit*>("draftBody")->isReadOnly()&&
-                    !d->findChild<QPushButton*>("draftAttachment")->isEnabled();
-                if(!frozen){d->findChild<QPushButton*>("draftCancel")->click();return;}
-                QTimer::singleShot(0,d,dismiss);
-                result->click();
-                if(std::string_view(scenario)=="post-sync") {checked=d->result()==QDialog::Accepted;
-                    if(!checked)d->findChild<QPushButton*>("draftCancel")->click();return;}
-                else checked=retained(d)&&!save->isEnabled()&&!reconfirm->isEnabled()&&result->isEnabled()&&
-                    d->findChild<QLineEdit*>("draftSubject")->isReadOnly()&&d->findChild<QPlainTextEdit*>("draftBody")->isReadOnly()&&fs::exists(held);
-                d->findChild<QPushButton*>("draftCancel")->click();
             });
-            probe->compose->trigger();probe->operationCheckpoint={};
-            if(!frozen||!checked||emls(probe->root)!=1)return false;
-            if(std::string_view(scenario)=="post-exchange") {
+            driver.stage="結果確定後の保護";
+            expect(emls(probe->root)==1,"結果確定後も1通");
+            if(exchange) {
                 struct stat current{};
-                if(::stat(foreignFile.c_str(),&current)||current.st_dev!=foreignIdentity.st_dev||current.st_ino!=foreignIdentity.st_ino||
-                    mail::draft_detail::readFile(foreignFile,1024*1024)!=foreignContent)return false;
+                expect(!::stat(foreignFile.c_str(),&current)&&current.st_dev==foreignIdentity.st_dev&&current.st_ino==foreignIdentity.st_ino&&
+                       mail::draft_detail::readFile(foreignFile,1024*1024)==foreignContent,"交換先の同一性・内容を保持");
             }
-            std::cout<<"REVIEW03 UI locale="<<code.toStdString()<<" item="<<(std::string_view(scenario)=="post-exchange"?3:6)<<
+            std::cout<<"REVIEW03 UI locale="<<code.toStdString()<<" item="<<(exchange?3:6)<<
                 " scenario="<<scenario<<" finalAdded=1 duplicate=0 foreignDeleted=0 retained=5 result="<<
-                (std::string_view(scenario)=="post-exchange"?"blocked+cancel":"confirmed")<<"\n";
+                (exchange?"blocked+cancel":"confirmed")<<"\n";
         }
-        return true;
     }
 
-    bool checkReview04Drafts(const QString& code) {
-        auto fixture=[&](const std::string& name) {
-            const auto data=root.parent_path()/("review04-draft-ui-"+name)/"MailData";
-            mail::makeFolder(data.parent_path());gg::migration2::create(data,data.parent_path()/"config/gg-mail-v2");
-            auto storage=std::make_shared<gg::registry::StorageLocator>(data,data.parent_path()/"config/gg-mail-v2");
-            auto window=std::make_unique<Window>(data,true,std::move(storage),now);
-            window->show();QApplication::processEvents();return window;
-        };
-        auto dismiss=[] {if(auto* message=qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))message->accept();};
-        auto fill=[](QDialog* dialog,const QString& body) {
-            dialog->findChild<QLineEdit*>("draftFrom")->setText("sender@example.invalid");
-            dialog->findChild<QLineEdit*>("draftTo")->setText("recipient@example.invalid");
-            dialog->findChild<QLineEdit*>("draftSubject")->setText("Review04 draft preparation");
-            dialog->findChild<QPlainTextEdit*>("draftBody")->setPlainText(body);
-        };
+    void checkReview04Drafts(const QString& code,UiDriver& driver) {
         auto emls=[](const fs::path& data) {
             if(!fs::exists(data/"Local/草稿"))return std::size_t(0);
             const auto files=mail::children(data/"Local/草稿",false);
@@ -1319,102 +1536,186 @@ public:
                 return file.extension()==".eml"&&file.filename().native().starts_with("draft-");}));
         };
         for(bool legacy:{false,true})for(bool exchange:{false,true}){
-            auto probe=fixture(std::string(legacy?"legacy":"base")+(exchange?"-exchange":"-continue"));
+            auto probe=draftFixture(driver,std::string("review04-draft-ui-")+(legacy?"legacy":"base")+(exchange?"-exchange":"-continue"));
             if(legacy){probe->pressReload(false);
-                if(!probe->selectByInput(probe->root/"Local/受信"))return false;}
+                expect(probe->selectByInput(probe->root/"Local/受信"),"受信を選択");}
             bool fault=true;int attempts=0;
             const auto boundary=legacy?"before-draft-directory-sync":"before-preparation-sync";
-            probe->operationCheckpoint=[&](const char* stage){
-                if(std::string_view(stage)==boundary){++attempts;if(fault)throw gg::registry::Error(gg::registry::Code::Io);}
-            };
+            QScopedValueRollback<gg::registry::Checkpoint> injection(probe->operationCheckpoint,driver.inject([&](std::string_view stage){
+                if(stage!=boundary)return false;
+                ++attempts;
+                return fault;
+            }));
             auto failAndCancel=[&](const QString& body,bool replaceTarget) {
-                bool cancelled=false,retained=false,actionable=false;int warnings=0;
-                QTimer::singleShot(0,probe.get(),[&] {
-                    auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
-                    fill(dialog,body);
+                const DraftFields fields{"Review04 draft preparation",body,{}};
+                probe->driveDraft(driver,[&](Dialog dialog){
+                    fields.fill(driver,dialog);
                     if(replaceTarget){
+                        expect(bool(probe->selectedAccount),"交換対象の選択");
                         const auto target=legacy?probe->root/"Local/草稿":probe->selectedAccount->base;
                         fs::rename(target,target.parent_path()/"retained-review04-preparation");mail::makeFolder(target);
-                        std::ofstream marker(target/"foreign-marker",std::ios::binary);marker<<"Synthetic replacement";
+                        std::ofstream marker(target/"foreign-marker",std::ios::binary);
+                        marker<<"Synthetic replacement";
+                        marker.close();expect(bool(marker),"交換先の印を作成");
                     }
-                    QTimer::singleShot(0,dialog,[&]{if(auto* warning=qobject_cast<QMessageBox*>(QApplication::activeModalWidget())){
-                        ++warnings;warning->accept();}});
-                    auto* save=dialog->findChild<QPushButton*>("draftSave");save->click();
-                    retained=dialog->findChild<QPlainTextEdit*>("draftBody")->toPlainText()==body&&
-                        dialog->findChild<QLineEdit*>("draftSubject")->text()=="Review04 draft preparation";
-                    actionable=!save->isEnabled()&&dialog->findChild<QPushButton*>("draftReconfirm")->isEnabled()&&
-                        !dialog->findChild<QPushButton*>("draftConfirmResult")->isEnabled()&&
-                        !dialog->findChild<QPlainTextEdit*>("draftBody")->isReadOnly();
-                    dialog->findChild<QPushButton*>("draftCancel")->click();cancelled=dialog->result()==QDialog::Rejected;
+                    draftWarning(driver,dialog,replaceTarget?changedWarning():preparationWarning());
+                    fields.controls(dialog,false,false);
+                    finishDraft(dialog,"draftCancel");
                 });
-                probe->compose->trigger();
-                return cancelled&&retained&&actionable&&warnings==1&&emls(probe->root)==0;
+                expect(!emls(probe->root),"準備失敗後の取消で追加なし");
             };
-            if(!failAndCancel("Cancelled first body",false)||attempts!=1)return false;
-            if(!probe->selectByInput(probe->root/"Local/受信")||!probe->compose->isEnabled())return false;
+            failAndCancel("Cancelled first body",false);
+            expect(attempts==1&&probe->selectByInput(probe->root/"Local/受信")&&probe->compose->isEnabled(),"初回失敗・再選択");
             if(exchange){
                 const auto baseBefore=probe->selectedAccount->base;
-                if(!failAndCancel("Replacement must remain untouched",true)||attempts!=1||(probe->selectedAccount&&probe->selectedAccount->writable()))return false;
+                failAndCancel("Replacement must remain untouched",true);
+                expect(attempts==1&&(!probe->selectedAccount||!probe->selectedAccount->writable()),"交換先で再試行禁止");
                 const auto target=legacy?probe->root/"Local/草稿":baseBefore;
                 std::ifstream marker(target/"foreign-marker",std::ios::binary);
-                if(std::string(std::istreambuf_iterator<char>(marker),{})!="Synthetic replacement")return false;
-                probe->operationCheckpoint={};
+                expect(std::string(std::istreambuf_iterator<char>(marker),{})=="Synthetic replacement","交換先の印を保持");
                 std::cout<<"REVIEW04 UI locale="<<code.toStdString()<<" F4 parent="<<(legacy?"legacy":"accounts")<<
                     " scenario=exchange initial-failure=1 cancelled=1 external-write=0 final-eml=0 retained=2\n";
                 continue;
             }
-            if(!failAndCancel("Explicit second body",false)||attempts!=2)return false;
-            if(!probe->selectByInput(probe->root/"Local/受信")||!probe->compose->isEnabled())return false;
-            fault=false;bool accepted=false;
-            QTimer::singleShot(0,probe.get(),[&] {
-                auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
-                fill(dialog,"Explicit second body");QTimer::singleShot(0,dialog,dismiss);
-                dialog->findChild<QPushButton*>("draftSave")->click();accepted=dialog->result()==QDialog::Accepted;
-                if(!accepted)dialog->findChild<QPushButton*>("draftCancel")->click();
+            failAndCancel("Explicit second body",false);
+            expect(attempts==2&&probe->selectByInput(probe->root/"Local/受信")&&probe->compose->isEnabled(),"2回目の失敗・再選択");
+            fault=false;
+            probe->driveDraft(driver,[&](Dialog dialog){
+                DraftFields{"Review04 draft preparation","Explicit second body",{}}.fill(driver,dialog);
+                finishDraft(dialog,"draftSave");
             });
-            probe->compose->trigger();probe->operationCheckpoint={};
-            if(!accepted||attempts!=3||emls(probe->root)!=1)return false;
+            driver.stage="復旧後の保存";
+            expect(attempts==3&&emls(probe->root)==1,"復旧後1通のみ");
             const auto saved=mail::children(probe->root/"Local/草稿",false);
-            if(mail::readDraft(saved.front()).body!="Explicit second body")return false;
+            expect(!saved.empty()&&mail::readDraft(saved.front()).body=="Explicit second body","再入力した本文だけを保存");
             std::cout<<"REVIEW04 UI locale="<<code.toStdString()<<" F4 parent="<<(legacy?"legacy":"accounts")<<
                 " scenario=continued-cancel-recover first-attempts=1 second-attempts=1 continued-eml=0 recovered-eml=1 old-body=0\n";
         }
-        return true;
     }
 
 #ifdef GG_GENERATION_UI_TEST
-    bool checkHistory(){
-        bool held=false;
-        QTimer t;connect(&t,&QTimer::timeout,this,[&]{
-            auto* dlg=qobject_cast<QDialog*>(QApplication::activeModalWidget());
-            if(!dlg||dlg->objectName()!="historyDialog")return;
-            auto* table=dlg->findChild<QTableWidget*>("historyTable");
-            held=table&&table->rowCount()>0&&table->selectedItems().empty();
-            QKeyEvent key(QEvent::KeyPress,Qt::Key_Escape,Qt::NoModifier);
-            QApplication::sendEvent(dlg,&key);
-        });
-        t.start(10);findChild<QAction*>("storageHistory")->trigger();t.stop();
-        return held&&compose->isEnabled();
+    static std::map<fs::path,std::string> snapshot(const fs::path& account) {
+        std::map<fs::path,std::string> result;
+        for(const auto& entry:fs::recursive_directory_iterator(account)){
+            if(entry.is_directory())result.emplace(entry.path().lexically_relative(account),"directory");
+            else if(entry.is_regular_file())result.emplace(entry.path().lexically_relative(account),mail::draft_detail::readFile(entry.path(),1024*1024));
+            else throw std::runtime_error("unexpected synthetic entry");
+        }
+        return result;
     }
-    bool checkResources(int limit,rlim_t expectedHard) {
-        int stage=0;
-        try {
+    void checkDraftTarget(UiDriver& driver){
+        driver.scenario="S3-05";
+        driver.stage="正常先と検査対象の準備";
+        const auto work=root.parent_path()/"draft-start",source=work/"source",data=work/"mail",config=work/"config/gg-mail-v2";
+        mail::makeFolder(work);mail::initialize(source);mail::makeFolder(source/"Other");
+        for(const auto& name:mail::topNames)if(name!="User")mail::makeFolder(source/"Other"/name);
+        gg::migration2::execute(gg::migration2::plan(source,data,config));
+        auto storage=std::make_shared<gg::registry::StorageLocator>(data,config);
+        const auto local=data/"Local",other=data/"Other",parent=local/"受信/Billing";
+        mail::Message m;m.subject="Other";m.body="Other synthetic draft";
+        gg::Account(other,storage).createDraft(m);
+        Window probe(data,true,storage,now);probe.show();QApplication::processEvents();
+        gg::Account target(local,storage);
+        target.createFolder("受信/Billing/Virtual");
+        const auto original=snapshot(local),metadata=snapshot(target.base),independent=snapshot(other);
+        probe.pressReload(false);
+        for(const auto* fault:{"missing","collision","enumeration"}){
+            driver.scenario=QString("S3-05-%1").arg(fault);
+            driver.stage="変更前の選択";
+            expect(probe.selectByInput(local/"受信")&&probe.inboxReady()&&probe.selectedAccount->folders().contains("受信/Billing/Virtual"),
+                   "仮想下位フォルダと親が正常");
+            const bool missing=std::string_view(fault)=="missing",collision=std::string_view(fault)=="collision";
+            // 検査権限に依存せず、最後の1段だけを mkdirat で作り、絶対パス列挙を失敗させる。
+            struct ExtraEntry {
+                int dir=-1;
+                std::string name=std::string(240,'x');
+                bool created=false;
+                ~ExtraEntry(){if(created)::unlinkat(dir,name.c_str(),AT_REMOVEDIR);if(dir>=0)::close(dir);}
+            } extra;
+            if(missing)fs::rename(parent,work/"held-parent");
+            else if(collision)mail::makeFolder(parent/"Virtual");
+            else{
+                auto path=parent;
+                while((path/extra.name).native().size()<PATH_MAX)path/=extra.name;
+                fs::create_directories(path);
+                extra.dir=::open(path.c_str(),O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+                extra.created=extra.dir>=0&&!::mkdirat(extra.dir,extra.name.c_str(),0700);
+                expect(extra.created,"列挙失敗用の合成ディレクトリ");
+            }
+            driver.stage="選択後に保存先を再検証";
+            bool observed=false;
+            try{probe.selectedAccount->folders();}
+            catch(const fs::filesystem_error& error){observed=!missing&&!collision&&error.code()==std::errc::filename_too_long;}
+            catch(const gg::registry::Error&){throw;}
+            catch(const std::runtime_error& error){observed=(missing||collision)&&std::string_view(error.what())=="Invalid mail directory";}
+            expect(observed&&!probe.selectedAccount->writable(),"フォルダの検証失敗を特定し書込み拒否");
+            {
+                bool reentered=false;
+                QObject receiver;
+                const auto connection=connect(probe.ui.statusbar,&QStatusBar::messageChanged,&receiver,[&]() noexcept {
+                    if(reentered||driver.first||!probe.invalidatingSelection)return;
+                    reentered=true;
+                    try{probe.newDraft();}catch(...){driver.record("選択解除通知からの再入");}
+                });
+                expect(bool(connection),"選択解除通知の接続");
+                driver.drive(&probe,"新規草稿を拒否",[&]{click(probe.ui.compose,"新規草稿");});
+                expect(reentered&&!probe.editingDraft&&!probe.invalidatingSelection,"解除通知からの再入を拒否し状態復旧");
+            }
+            expect(probe.blockedActions(driver)&&!probe.selectedReference&&
+                   probe.ui.statusbar->currentMessage()==tr("選択していた保存先が変更されました。一覧で保存先を選び直してください。")&&
+                   fs::is_empty(local/"草稿")&&snapshot(target.base)==metadata&&snapshot(other)==independent,
+                   "通知・選択解除・未確認先と正常先に書込みなし");
+            expect(probe.selectByInput(other/"草稿")&&probe.inboxReady()&&probe.ui.body->toPlainText().contains("Other synthetic draft"),
+                   "正常先の閲覧と草稿操作を維持");
+            probe.driveDraft(driver,[&](Dialog dialog){finishDraft(dialog,"draftCancel");});
+            driver.stage="元の実体を復旧・再選択";
+            if(missing)fs::rename(work/"held-parent",parent);
+            else if(collision)expect(fs::remove(parent/"Virtual"),"合成した衝突名を解消");
+            else{
+                expect(!::unlinkat(extra.dir,extra.name.c_str(),AT_REMOVEDIR),"列挙障害を解消");
+                extra.created=false;
+                fs::remove_all(parent/extra.name);
+            }
+            probe.pressReload(false);
+            expect(probe.selectedAccount&&probe.selectedAccount->account==other,"復旧先へ自動切替しない");
+            expect(probe.selectByInput(local/"受信")&&probe.inboxReady(),"明示再選択後の受信1通・本文・草稿操作");
+            probe.driveDraft(driver,[&](Dialog dialog){finishDraft(dialog,"draftCancel");});
+            expect(snapshot(local)==original&&snapshot(target.base)==metadata&&snapshot(other)==independent,"原本と他の保存先を保持");
+        }
+    }
+    bool checkHistory(const QString& code){
+        UiDriver driver(code);
+        driver.scenario="history";
+        return driver.run([&]{
+            driver.drive(this,"履歴画面",[&]{
+                auto* history=findChild<QAction*>("storageHistory");
+                expect(history&&history->isEnabled(),"保存先と履歴の操作");
+                history->trigger();
+            },[&](Dialog dialog,int){
+                expect(dialog->objectName()=="historyDialog","履歴画面");
+                auto table=child<QTableWidget>(dialog,"historyTable");
+                expect(table->rowCount()>0&&table->selectedItems().empty(),"履歴あり・未選択");
+                QKeyEvent key(QEvent::KeyPress,Qt::Key_Escape,Qt::NoModifier);
+                QApplication::sendEvent(dialog,&key);
+            });
+            expect(compose->isEnabled(),"履歴を閉じた後に草稿操作可能");
+            checkDraftTarget(driver);
+        });
+    }
+    bool checkResources(const QString& code,int limit,rlim_t expectedHard) {
+        UiDriver driver(code);
+        driver.scenario=QString("fd-%1").arg(limit);
+        return driver.run([&]{expect(checkResourceSteps(driver,limit,expectedHard),"FD上限・消費・保存先保護");});
+    }
+    bool checkResourceSteps(UiDriver& driver,int limit,rlim_t expectedHard) {
+        driver.stage="FD上限";
         auto countFd=[]()->int {DIR* d=::opendir("/proc/self/fd");if(!d)return -1;int n=0;
             while(const auto* item=::readdir(d))if(std::string_view(item->d_name)!="."&&std::string_view(item->d_name)!="..")++n;
             ::closedir(d);return n;};
         struct rlimit effective{};if(::getrlimit(RLIMIT_NOFILE,&effective)||effective.rlim_cur!=rlim_t(limit)||effective.rlim_max!=expectedHard)return false;
-        stage=1;pressReload(false);
+        driver.stage="FD一覧";pressReload(false);
         if(selections.size()!=40||ui.folders->topLevelItemCount()!=40)return false;
         const auto normalCount=selections.size();
-        auto snapshot=[](const fs::path& account){
-            std::map<fs::path,std::string> result;
-            for(const auto& entry:fs::recursive_directory_iterator(account)){
-                if(entry.is_directory())result.emplace(entry.path().lexically_relative(account),"directory");
-                else if(entry.is_regular_file())result.emplace(entry.path().lexically_relative(account),mail::draft_detail::readFile(entry.path(),1024*1024));
-                else throw std::runtime_error("unexpected synthetic entry");
-            }
-            return result;
-        };
         std::map<fs::path,std::map<fs::path,std::string>> metadata;
         std::map<fs::path,std::pair<gg::AccountReference,std::map<fs::path,std::string>>> untouched;
         for(const auto& [account,reference]:selections)if(account!=root/"Local"&&account!=root/"Mailbox9")untouched.emplace(account,std::make_pair(reference,snapshot(account)));
@@ -1425,38 +1726,50 @@ public:
         int maximum=countFd(),migrationCount=-1;
         auto observe=[&]{const int n=countFd();maximum=std::max(maximum,n);return n;};
         auto cancelMigration=[&](int expected=40){
-            QTimer inspect;inspect.setInterval(0);bool shown=false;
-            connect(&inspect,&QTimer::timeout,this,[&]{observe();auto* d=qobject_cast<QDialog*>(QApplication::activeModalWidget());
-                auto* choices=d?d->findChild<QComboBox*>("targetAccount"):nullptr;
-                if(!choices)return;
-                migrationCount=choices->count()-1;std::set<QString> names;
-                for(int n=1;n<choices->count();++n)names.insert(choices->itemText(n));
-                shown=migrationCount==expected&&names.size()==std::size_t(expected);
-                if(expected==39)shown=shown&&!names.contains("Local")&&!names.contains("retained");inspect.stop();d->reject();});
-            inspect.start();gg::migrate(this,*selectedAccount,{"受信"},display(source));inspect.stop();return shown;
+            expect(bool(selectedAccount),"移行先を選択");
+            driver.drive(this,"移行画面",[&]{gg::migrate(this,*selectedAccount,{"受信"},display(source));},
+                [&](Dialog dialog,int){
+                    observe();
+                    auto choices=child<QComboBox>(dialog,"targetAccount");
+                    migrationCount=choices->count()-1;std::set<QString> names;
+                    for(int n=1;n<choices->count();++n)names.insert(choices->itemText(n));
+                    expect(migrationCount==expected&&names.size()==std::size_t(expected),"移行先の件数と重複なし");
+                    if(expected==39)expect(!names.contains("Local")&&!names.contains("retained"),"隔離先を移行対象外にする");
+                    auto* box=dialog->findChild<QDialogButtonBox*>();
+                    expect(box!=nullptr,"移行画面のボタン");
+                    click(box->button(QDialogButtonBox::Cancel),"移行取消");
+                });
+            return true;
         };
-        stage=2;if(!selectByInput(root/"Local/草稿")||!cancelMigration())return false;
+        auto cancelDraft=[&]{
+            driveDraft(driver,[&](Dialog dialog){observe();finishDraft(dialog,"draftCancel");});
+        };
+        driver.stage="FD移行先";if(!selectByInput(root/"Local/草稿")||!cancelMigration())return false;
         const int normalMigrationCount=migrationCount;
         // Warm up Qt's worker and dialog infrastructure before leak accounting.
-        QTimer::singleShot(0,this,[&]{observe();if(auto*d=qobject_cast<QDialog*>(QApplication::activeModalWidget()))d->findChild<QPushButton*>("draftCancel")->click();});compose->trigger();
-        stage=3;const int before=observe();int after=before;
+        cancelDraft();
+        driver.stage="FD反復";const int before=observe();int after=before;
         for(int n=0;n<10;++n){
             pressReload(n%2);if(selections.size()!=40)return false;
             const auto chosen=n%2?root/"Local/草稿":root/"Mailbox9/草稿";
             if(!selectByInput(chosen,n%2))return false;
-            QTimer::singleShot(0,this,[&]{observe();if(auto*d=qobject_cast<QDialog*>(QApplication::activeModalWidget()))d->findChild<QPushButton*>("draftCancel")->click();});compose->trigger();
+            cancelDraft();
             if(!cancelMigration())return false;after=observe();if(after>before)return false;
         }
-        stage=4;int saved=0;
+        driver.stage="FD草稿保存";int saved=0;
         for(const auto& a:{root/"Local",root/"Mailbox9"}){
             if(!selectByInput(a/"草稿"))return false;
-            QTimer::singleShot(0,this,[&]{observe();if(auto*d=qobject_cast<QDialog*>(QApplication::activeModalWidget())){
-                d->findChild<QLineEdit*>("draftSubject")->setText("FD synthetic draft");d->findChild<QPlainTextEdit*>("draftBody")->setPlainText("FD readback");d->findChild<QPushButton*>("draftSave")->click();}});compose->trigger();
+            driveDraft(driver,[&](Dialog dialog){
+                observe();
+                child<QLineEdit>(dialog,"draftSubject")->setText("FD synthetic draft");
+                child<QPlainTextEdit>(dialog,"draftBody")->setPlainText("FD readback");
+                finishDraft(dialog,"draftSave");
+            });
             const auto files=mail::children(a/"草稿",false);int matches=0;
             for(const auto& file:files)if(mail::readDraft(file).subject=="FD synthetic draft"&&mail::readDraft(file).body=="FD readback")++matches;
             if(matches!=1)return false;++saved;
         }
-        stage=5;for(const auto& [account,expected]:untouched){
+        driver.stage="FD同一性検査";for(const auto& [account,expected]:untouched){
             gg::Account current(expected.first,locator);
             if(snapshot(account)!=expected.second||snapshot(current.base)!=metadata.at(account))return false;
         }
@@ -1464,8 +1777,8 @@ public:
         const auto other=root/"Mailbox39",held=root.parent_path()/"fd-held";
         fs::rename(other,held);mail::makeFolder(other);for(const auto& name:mail::topNames)if(name!="User")mail::makeFolder(other/name);
         if(selectByInput(other/"草稿")&&compose->isEnabled())return false;
-        for(bool key:{true,true,false,false}){pressReload(key);if(!blockedActions())return false;}
-        fs::remove_all(other);fs::rename(held,other);pressReload(false);if(!blockedActions())return false;
+        for(bool key:{true,true,false,false}){pressReload(key);if(!blockedActions(driver))return false;}
+        fs::remove_all(other);fs::rename(held,other);pressReload(false);if(!blockedActions(driver))return false;
         if(!selectByInput(root/"Local/草稿"))return false;
         // R1 remains enforced after reducing the list's descriptor lifetime.
         const auto draft=root/"Local/草稿",heldDraft=root.parent_path()/"fd-draft-held";
@@ -1475,15 +1788,25 @@ public:
         if(!rejected||!mail::children(draft,false).empty()||mail::children(heldDraft,false).size()!=2)return false;
         fs::remove(draft);fs::rename(heldDraft,draft);
         // Resource exhaustion must be a temporary, explained selection failure.
-        std::vector<int> occupied;
-        for(;;){const int fd=::open("/dev/null",O_RDONLY|O_CLOEXEC);if(fd<0)break;occupied.push_back(fd);}
-        const bool exhausted=errno==EMFILE;
-        selectByInput(root/"Mailbox1/草稿");
-        const bool explained=!compose->isEnabled()&&ui.statusbar->currentMessage()==tr("利用できるファイル数が不足しています。他の処理を閉じて再試行してください。");
-        for(int fd:occupied)::close(fd);
-        if(!exhausted||!explained)return false;
-        pressReload(false);
-        if(selections.size()!=40||!selectByInput(root/"Local/草稿")||!compose->isEnabled())return false;
+        for(bool startDraft:{false,true}){
+            driver.stage=startDraft?"FD不足時の草稿開始":"FD不足時の選択";
+            {
+                struct Occupied {
+                    std::vector<int> descriptors;
+                    ~Occupied(){for(int fd:descriptors)::close(fd);}
+                } occupied;
+                occupied.descriptors.reserve(limit);
+                for(;;){const int fd=::open("/dev/null",O_RDONLY|O_CLOEXEC);if(fd<0)break;occupied.descriptors.push_back(fd);}
+                expect(errno==EMFILE,"プロセスのFD上限に到達");
+                if(startDraft)driver.drive(this,"FD不足時の草稿開始拒否",[&]{click(ui.compose,"草稿開始");});
+                else selectByInput(root/"Mailbox1/草稿");
+                expect(!compose->isEnabled()&&ui.statusbar->currentMessage()==tr("利用できるファイル数が不足しています。他の処理を閉じて再試行してください。"),
+                       "保存先変更と区別した資源不足通知");
+            }
+            pressReload(false);
+            expect(selections.size()==40&&selectByInput(root/"Local/草稿")&&compose->isEnabled()&&mail::children(draft,false).size()==2,
+                   "FD復旧後の再選択・追加保存なし");
+        }
         // R2 must remain isolated even under the smaller descriptor limit.
         auto boxes=locator->list();auto local=std::find_if(boxes.begin(),boxes.end(),[&](const auto& box){return box.account==root/"Local";});
         if(local==boxes.end())return false;
@@ -1509,8 +1832,6 @@ public:
         if(mail::children(root/"Mailbox9/草稿",false).size()!=2||bytes(manifest)!=oldManifest||bytes(binding)!=oldBinding)return false;
         std::cout<<"FD limit="<<limit<<" normal="<<normalCount<<" migration="<<normalMigrationCount<<" isolated=0 saved="<<saved<<" othersUnchanged=38 iterations=10 before="<<before<<" after="<<after<<" maximum="<<maximum<<" R1=reject R2=reject R5=wait resource=transient+explained normalAfterR2="<<selections.size()<<" migrationAfterR2="<<migrationCount<<" isolatedAfterR2="<<isolated<<"\n";
         return before>=0&&after==before&&saved==2;
-        }catch(const gg::registry::Error& e){std::cerr<<"FD failure stage="<<stage<<" code="<<int(e.code)<<std::endl;throw;}
-        catch(...){std::cerr<<"FD failure stage="<<stage<<" nonregistry"<<std::endl;throw;}
     }
 #endif
 
@@ -1634,8 +1955,8 @@ int main(int argc, char **argv) {
         if (test) {
             app.processEvents();
 #ifdef GG_GENERATION_UI_TEST
-            if(resourceTestLimit&&!w.checkResources(resourceTestLimit,resourceTestHard))return 4;
-            if(!resourceTestLimit&&!w.checkHistory())return 4;
+            if(resourceTestLimit&&!w.checkResources(code,resourceTestLimit,resourceTestHard))return 4;
+            if(!resourceTestLimit&&!w.checkHistory(code))return 4;
 #else
             if(!w.check(code))return 4;
 #endif

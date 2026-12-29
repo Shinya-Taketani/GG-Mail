@@ -892,6 +892,7 @@ void verifyReady(const fs::path& root,const fs::path& config){
         const auto s=session.stream("box/"+key);
         const auto b=gen::inspect(s,true);
         require(!b.head().isEmpty());
+        validateRuleRestores(root,name,s,b);
         if(auto it=before.rules.find(key);it!=before.rules.end())for(auto& [version,ref]:it->second){
             gen::syncFile(s.path/"objects"/(str(version)+".json"));
             auto rule=gen::readObject(s,ref);
@@ -932,6 +933,8 @@ void backup(const fs::path& source,const fs::path& target,Checkpoint hook){
         for(const auto& key:names(Directory(source/profile/"accounts",false,true))){
             auto k=text(key);require(uuid4(k)||hexKey(k));
             auto b=current("box/"+k);
+            validateRuleRestores(source,imported.owners.contains(k)?imported.owners.at(k):k,
+                                 stream(source,{},p,{},"box/"+k),b);
             auto rules=imported.rules[k];
             for(const auto& commit:b.commits){
                 auto r=commit["values"].toObject()["rules"].toObject();

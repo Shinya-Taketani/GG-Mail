@@ -335,6 +335,17 @@ bool Account::writable() const {
         return true;
     }
     catch(const registry::Error& error){if(error.code==registry::Code::Resource)throw;return false;}
+    catch(const mail::DraftResourceUnavailable&){throw registry::Error(registry::Code::Resource);}
+    catch(const fs::filesystem_error& error){
+        // mail::collect の列挙失敗も、FD 不足と対象の検証失敗を区別する。
+        if(error.code()==std::errc::too_many_files_open||error.code()==std::errc::too_many_files_open_in_system)
+            throw registry::Error(registry::Code::Resource);
+        return false;
+    }
+    catch(const std::runtime_error&){
+        // readFolders の実親欠落・仮想名の衝突等で mail::ensure が失敗した。
+        return false;
+    }
 }
 fs::path Account::source(const QString& relative) const {
     ensure(safeRelative(relative));
@@ -521,23 +532,126 @@ void checkBook(const Obj& book,const QString& owner,const QString& id) {
         registry::require(safeRelative(it.key())&&!it.value().toString().isEmpty());
     registry::require(targets(book,bindings)==bindings);
 }
+// scan が実体と親の DAG を照合した後、B ごとにルール版とその導入元を対応付ける。
+// 状態更新や分岐解決は既存の版を継承するだけで、復元元の世代にはならない。
+struct RuleIndex {
+    QMap<QString,Obj> refs,origins;
+    void load(const fs::path& root,const QString& owner,const generation::Stream& s,
+              const generation::Snapshot& snap,bool restoring=false){
+        using registry::require;
+        bool restored=false;
+        QString initial;
+        for(auto it=snap.commits.cbegin();it!=snap.commits.cend();++it){
+            const auto& record=it.value();
+            const auto parents=record["parents"].toArray();
+            if(parents.size()>1)continue; // headsOf が chosen の values と照合済み
+            const auto values=record["values"].toObject();
+            const auto prior=parents.isEmpty()?Obj{}:
+                snap.commits.value(parents.first().toObject()["id"].toString())["values"].toObject();
+            const auto ref=values["rules"].toObject();
+            if(record["kind"]=="restore"){
+                restored=true;
+                require(!ref.isEmpty()&&ref!=prior["rules"].toObject()&&
+                        values["folders"]==prior["folders"]&&values["state"]==prior["state"]);
+            }
+            if(ref==prior["rules"].toObject())continue;
+            const auto id=ref["id"].toString();
+            require(registry::uuid4(id)&&!refs.contains(id));
+            refs[id]=ref;
+            origins[id]={{"type","generation"},{"ref",snap.refs.value(it.key())}};
+            if(parents.isEmpty())initial=it.key();
+        }
+        if(!initial.isEmpty()){
+            const auto inventory=migration2::inventory(root);
+            const auto key=s.name.mid(4);
+            if(auto rules=inventory.rules.find(key);rules!=inventory.rules.end()){
+                auto origin=snap.refs.value(initial);origin["stream"]=s.name;
+                require(inventory.ready["profileId"]==s.profileId&&inventory.owners.at(key)==owner&&
+                        inventory.origins.at(key)==origin);
+                for(const auto& [v,ref]:rules->second){
+                    require(validId(v)&&ref["id"]==v&&!refs.contains(v));
+                    refs[v]=ref;
+                    origins[v]={{"type","importedRule"},{"ref",ref}};
+                }
+            }
+        }
+        if(restored||restoring)validate(s,snap,owner);
+    }
+
+    void validate(const generation::Stream& s,const generation::Snapshot& snap,const QString& owner) const {
+        using registry::require;
+        QMap<QString,QStringList> children;
+        QMap<QString,QString> sources;
+        for(auto it=refs.cbegin();it!=refs.cend();++it){
+            const auto id=it.key();
+            const auto book=generation::readObject(s,it.value());
+            checkBook(book,owner,id);
+            const auto previous=book["previous"].toString();
+            children[previous].append(id);
+            const auto origin=origins.value(id);
+            const auto record=origin["type"]=="generation"?
+                snap.commits.value(origin["ref"].toObject()["id"].toString()):Obj{};
+            const auto parents=record["parents"].toArray();
+            if(parents.isEmpty()){
+                // 移行時の起点と旧版だけが旧版の previous を持てる。
+                require(previous.isEmpty()||origins.value(previous)["type"]=="importedRule");
+                continue;
+            }
+            const auto parent=snap.commits.value(parents.first().toObject()["id"].toString());
+            require(previous==parent["values"].toObject()["rules"].toObject()["id"].toString());
+            if(record["kind"]!="restore")continue;
+            const auto from=record["restoredFrom"].toObject();
+            auto source=from["ref"].toObject()["id"].toString();
+            if(from["type"]=="generation")
+                source=snap.commits.value(source)["values"].toObject()["rules"].toObject()["id"].toString();
+            require(!source.isEmpty()&&source!=previous&&origins.value(source)==from);
+            const auto original=generation::readObject(s,refs.value(source));
+            require(book["autoIn"]==false&&book["autoOut"]==false&&
+                    book["rules"]==original["rules"]&&book["imports"]==original["imports"]);
+            sources[id]=source;
+        }
+        // previous を逆向きに一度だけたどる。枝を出るときに祖先集合から外す。
+        // 直前版・自分・子孫・兄弟を認めず、起点から届かない循環や欠落も拒否する。
+        QStringList stack=children.value(QString{});
+        QSet<QString> ancestors;
+        qsizetype visited=0;
+        while(!stack.isEmpty()){
+            const auto id=stack.takeLast();
+            if(ancestors.remove(id))continue;
+            require(ancestors.size()<10000&&(!sources.contains(id)||ancestors.contains(sources.value(id))));
+            ++visited;ancestors.insert(id);
+            stack.append(id);stack.append(children.value(id));
+        }
+        require(visited==refs.size());
+    }
+};
+}
+void validateRuleRestores(const fs::path& root,const QString& owner,const generation::Stream& s,
+                          const generation::Snapshot& snap){
+    if(std::any_of(snap.commits.cbegin(),snap.commits.cend(),[](const Obj& row){return row["kind"]=="restore";}))
+        RuleIndex{}.load(root,owner,s,snap);
+}
+namespace {
 // B is one logical snapshot. Never obtain folders, rules and state from
 // different tips, even while another process changes the selected account.
 struct BoxRead {
     const Account& account;
     std::optional<generation::Stream> stream;
     generation::Snapshot snapshot;
-    explicit BoxRead(const Account& a):account(a) {
+    RuleIndex rules;
+    explicit BoxRead(const Account& a,bool restoring=false):account(a) {
         if(a.locator->format2()){
             stream=boxStream(a);
             snapshot=generation::inspect(*stream);
             (void)snapshot.head();
+            rules.load(a.locator->root(),pathString(a.account.filename()),*stream,snapshot,restoring);
         }else registry::require(!a.storage.writable,registry::Code::Reconfirm);
     }
     BoxRead(const Account& a,generation::Stream s,generation::Snapshot branches,const QString& chosen)
         :account(a),stream(std::move(s)),snapshot(std::move(branches)) {
         registry::require(snapshot.heads.contains(chosen),registry::Code::Reconfirm);
         snapshot.heads={chosen};
+        rules.load(a.locator->root(),pathString(a.account.filename()),*stream,snapshot);
     }
     Obj body(const QString& name) const {
         if(stream)return generation::body(*stream,snapshot,name);
@@ -586,45 +700,21 @@ RuleHistory books(const BoxRead& box,const QString& requested={}) {
     const auto owner=pathString(a.account.filename());
     RuleHistory out;
     QString id;
-    QMap<QString,Obj> refs,origins;
-    if(box.stream){
-        id=box.snapshot.values()["rules"].toObject()["id"].toString();
-        for(auto it=box.snapshot.commits.cbegin();it!=box.snapshot.commits.cend();++it){
-            const auto record=it.value();
-            const auto ref=record["values"].toObject()["rules"].toObject();
-            if(ref.isEmpty())continue;
-            const auto v=ref["id"].toString();
-            ensure(!refs.contains(v)||refs[v]==ref);
-            refs[v]=ref;
-            // The generation introducing the rule, not a later state-only save.
-            const auto parents=record["parents"].toArray();
-            if(parents.isEmpty()||(parents.size()==1&&box.snapshot.commits.value(
-               parents.first().toObject()["id"].toString())["values"].toObject()["rules"]!=ref))
-                origins[v]={{"type","generation"},{"ref",box.snapshot.refs.value(it.key())}};
-        }
-    }else id=version(json(a.base/"rules/current.json",true));
-    bool inventoryLoaded=false;
+    if(box.stream)id=box.snapshot.values()["rules"].toObject()["id"].toString();
+    else id=version(json(a.base/"rules/current.json",true));
     QSet<QString> seen;
     while(!id.isEmpty()){
         ensure(validId(id)&&!seen.contains(id)&&seen.size()<10000);
         seen.insert(id);out.ids<<id;
         Obj data;
         if(box.stream){
-            if(!refs.contains(id)&&!inventoryLoaded){
-                inventoryLoaded=true;
-                auto inventory=migration2::inventory(a.locator->root());
-                for(const auto& [v,ref]:inventory.rules[pathString(a.base.filename())]){
-                    ensure(!refs.contains(v)&&v==ref["id"]);
-                    refs[v]=ref;origins[v]={{"type","importedRule"},{"ref",ref}};
-                }
-            }
-            ensure(refs.contains(id)&&origins.contains(id));
-            data=generation::readObject(*box.stream,refs[id]);
+            registry::require(box.rules.refs.contains(id)&&box.rules.origins.contains(id));
+            data=generation::readObject(*box.stream,box.rules.refs.value(id));
         }else data=json(a.base/"rules"/str(id)/"rules.json");
         checkBook(data,owner,id);
         out.versions.append({id,data["time"].toString(),data["rules"].toArray().size()});
         if(out.ids.size()==1)out.current=data;
-        if(id==requested){out.requested=data;out.restoredFrom=origins.value(id);}
+        if(id==requested){out.requested=data;out.restoredFrom=box.rules.origins.value(id);}
         id=data["previous"].toString();
     }
     ensure(requested.isEmpty()||!out.requested.isEmpty());
@@ -683,8 +773,10 @@ std::pair<AccountReference,QStringList> Account::listEntry(const registry::Mailb
         lock.emplace(registry::io::Directory(a.base.parent_path().parent_path(),false,true));
         generation::Stream s{a.base/"meta",{},listed.profileId,{},"box/"+pathString(a.base.filename())};
         const auto snapshot=generation::inspect(s);
-        if(snapshot.heads.size()==1&&snapshot.pending.isEmpty()&&snapshot.uncertain.isEmpty())
+        if(snapshot.heads.size()==1&&snapshot.pending.isEmpty()&&snapshot.uncertain.isEmpty()){
+            validateRuleRestores(a.locator->root(),pathString(a.account.filename()),s,snapshot);
             extra=generation::body(s,snapshot,"folders");
+        }
         // For an interrupted save or a branch, only list the real folders.
         // Selection opens the account for verification, never a provisional tip.
     }else extra=json(a.base/"folders.json",true);
@@ -719,7 +811,7 @@ std::shared_ptr<const Approval> Account::confirmChange() const {
 }
 void Account::save(Obj data,QString restoredVersion,std::shared_ptr<const Approval> approval) const {
     AccountLock lock(*this);
-    BoxRead box(*this);
+    BoxRead box(*this,!restoredVersion.isEmpty());
     const auto history=books(box,restoredVersion);
     const auto previous=version(history.current);
     ensure(version(data)==previous&&history.ids.size()<10000);
@@ -1037,8 +1129,10 @@ std::shared_ptr<const Approval> Account::confirmResolution(const generation::Sna
     registry::require(current.heads.size()>1&&current.pending.isEmpty()&&current.uncertain.isEmpty()&&
         current.heads==expected.heads&&current.refs==expected.refs&&current.commits==expected.commits,
         registry::Code::Conflict);
+    // 全分岐に共通の導入元と復元履歴は一度だけ検証し、先端ごとに採用内容を照合する。
+    BoxRead selected(*this,stream,current,current.heads.first());
     for(const auto& head:current.heads){
-        const BoxRead selected(*this,stream,current,head);
+        selected.snapshot.heads={head};
         approval->branches[head]=Obj{{"ref",current.refs.value(head)},{"folders",key(checkContents(selected))}};
     }
     return approval;
@@ -1066,7 +1160,10 @@ generation::Snapshot Account::resolveBranch(const generation::Snapshot& expected
 generation::Result Account::verifyOperation(const QString& id,bool complete,bool abort) const {
     registry::require(registry::uuid4(id)&&sameTarget()&&locator->format2(),registry::Code::Reconfirm);
     const auto stream=boxStream(*this);
-    if(!complete&&!abort)return generation::verify(stream,id);
+    auto validateHistory=[&](const generation::Snapshot& snap){
+        validateRuleRestores(locator->root(),pathString(account.filename()),stream,snap);
+    };
+    if(!complete&&!abort)return generation::verify(stream,id,false,false,{},validateHistory);
     AccountLock lock(*this,{},true);
     registry::io::Directory checks(stream.checks,false,true);
     const auto record=checks.read(str(id)+".json");
@@ -1106,7 +1203,7 @@ generation::Result Account::verifyOperation(const QString& id,bool complete,bool
         registry::require(decision==evidence["decision"],registry::Code::Reconfirm);
     };
     validate();
-    return generation::verify(stream,id,complete,abort,validate);
+    return generation::verify(stream,id,complete,abort,validate,validateHistory);
 }
 Result Account::onCommit(Event type,const QString& id,const QString& eventId) const {
     const bool send=type==Event::AcceptedSent;

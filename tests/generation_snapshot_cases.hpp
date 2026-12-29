@@ -329,4 +329,3 @@ void generationSnapshotCases(){
     snapshot_cases::publication(Target::State,"state publication");
     snapshot_cases::readSnapshot();
 }
-}

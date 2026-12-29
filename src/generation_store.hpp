@@ -43,7 +43,9 @@ QStringList headsOf(const Snapshot&);
 Snapshot inspect(const Stream&,bool sync=false);
 Snapshot commit(const Stream&,const Snapshot& expected,Change change);
 enum class Result { Current, Historical, NotSaved, Pending, Uncertain, Conflict };
-Result verify(const Stream&,const QString& id,bool complete=false,bool abort=false,const std::function<void()>& validate={});
+Result verify(const Stream&,const QString& id,bool complete=false,bool abort=false,
+              const std::function<void()>& validate={},
+              const std::function<void(const Snapshot&)>& validateHistory={});
 void syncFile(const fs::path&);
 void syncDirectory(const fs::path&);
 }

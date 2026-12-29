@@ -1,4 +1,6 @@
 #include "generation_store.hpp"
+#include "generation_fixture.hpp"
+#include "adapters/catalog.hpp"
 #include <QTemporaryDir>
 #include <QJsonDocument>
 #include <array>
@@ -21,7 +23,7 @@
 using namespace gg::generation;
 using namespace gg::registry;
 namespace {
-#define CHECK(...) do{if(!(__VA_ARGS__))throw std::runtime_error("failed line "+std::to_string(__LINE__));}while(0)
+#define CHECK(...) do{if(!(__VA_ARGS__))throw std::runtime_error(__FILE__ ":"+std::to_string(__LINE__)+" " #__VA_ARGS__);}while(0)
 template<class F> bool rejectsWith(Code code,F f){
     try{f();return false;}catch(const Error& e){return e.code==code;}
 }
@@ -355,55 +357,76 @@ void recheck(const Fixture& f,const Change& c,const StopPoint& point,const Files
     CHECK(verify(stream,c.id)==point.expected);
     CHECK(persisted(stream)==stopped);
 }
-void crashAt(const StopPoint& point){
-    Fixture f(true);auto c=f.update();
-    const auto original=persisted(f.stream);
-    CHECK(original.size()==5);
+template<class Write,class Capture,class Read>
+void interruptAndReopen(std::string_view stage,Write write,Capture capture,Read read){
     Channel channel;
     const auto pid=::fork();
     if(pid==0){
         Channel::closeEnd(channel.parent);
         try{
-            c.checkpoint=[&](const char* stage){
-                if(point.name!=stage)return;
-                if(!Channel::sendPoint(channel.child,stage))_exit(9);
+            write([&](const char* name){
+                if(stage!=name)return;
+                if(!Channel::sendPoint(channel.child,name))_exit(9);
                 // Wait for the parent to stop this child. EOF is never success.
                 Channel::received(channel.child,"");
                 _exit(10);
-            };
-            commit(f.stream,f.first,c);
+            });
             _exit(8);
-        }catch(...){_exit(7);}
+        }catch(const Error& e){std::cerr<<"writer "<<stage<<" registry="<<int(e.code)<<std::endl;_exit(7);}
+        catch(const std::exception& e){std::cerr<<"writer "<<stage<<": "<<e.what()<<std::endl;_exit(7);}
+        catch(...){_exit(7);}
     }
     Channel::closeEnd(channel.child);
     Child writer(pid);
-    const bool reached=Channel::received(channel.parent,point.name);
-    const auto stopped=reached?persisted(f.stream):Files{};
-    const bool sent=reached&&::kill(pid,SIGKILL)==0;
+    const bool reached=Channel::received(channel.parent,stage);
+    if(!reached){
+        Channel::closeEnd(channel.parent);
+        const auto waited=writer.wait();
+        std::cerr<<"checkpoint missed stage="<<stage<<" writer="<<pid<<" waited="<<waited
+                 <<" raw="<<writer.status<<std::endl;
+        CHECK(reached);
+    }
+    const auto stopped=capture();
+    const bool sent=::kill(pid,SIGKILL)==0;
     if(!sent)Channel::closeEnd(channel.parent);
     const auto waited=writer.wait();
     Channel::closeEnd(channel.parent);
     const bool signaled=waited==pid&&WIFSIGNALED(writer.status);
     const int actual=signaled?WTERMSIG(writer.status):-1;
-    std::cout<<"G1-05 stage="<<point.name<<" writer="<<pid<<" notified="<<reached
+    std::cout<<"G1-05 stage="<<stage<<" writer="<<pid<<" notified="<<reached
              <<" sent="<<sent<<" waited="<<waited<<" raw="<<writer.status<<" signal="<<actual<<std::endl;
     CHECK(reached&&sent&&waited==pid&&signaled&&actual==SIGKILL);
 
     const auto readerPid=::fork();
     if(readerPid==0){
-        try{recheck(f,c,point,original,stopped);_exit(0);}
-        catch(const std::exception& e){std::cerr<<"recheck "<<point.name<<": "<<e.what()<<std::endl;_exit(20);}
+        try{read(stopped);_exit(0);}
+        catch(const Error& e){std::cerr<<"recheck "<<stage<<" registry="<<int(e.code)<<std::endl;_exit(20);}
+        catch(const std::exception& e){std::cerr<<"recheck "<<stage<<": "<<e.what()<<std::endl;_exit(20);}
         catch(...){_exit(21);}
     }
     Child reader(readerPid);
     const auto checked=reader.wait();
     const bool normal=checked==readerPid&&WIFEXITED(reader.status);
     const int result=normal?WEXITSTATUS(reader.status):-1;
-    std::cout<<"G1-05 stage="<<point.name<<" reader="<<readerPid<<" waited="<<checked<<" raw="<<reader.status
+    std::cout<<"G1-05 stage="<<stage<<" reader="<<readerPid<<" waited="<<checked<<" raw="<<reader.status
              <<" signal="<<(checked==readerPid&&WIFSIGNALED(reader.status)?WTERMSIG(reader.status):-1)
              <<" recheckExit="<<result<<std::endl;
     CHECK(checked==readerPid&&normal&&result==0);
+}
 
+#include "registration_stop_cases.hpp"
+#include "generation_operation_cases.hpp"
+
+void crashAt(const StopPoint& point){
+    Fixture f(true);auto c=f.update();
+    const auto original=persisted(f.stream);
+    CHECK(original.size()==5);
+    Files stopped;
+    interruptAndReopen(point.name,[&](const auto& checkpoint){
+        c.checkpoint=checkpoint;
+        commit(f.stream,f.first,c);
+    },[&]{stopped=persisted(f.stream);return stopped;},
+    [&](const Files& files){recheck(f,c,point,original,files);});
     if(point.expected==Result::Pending)CHECK(verify(f.stream,c.id,false,true)==Result::NotSaved);
     if(point.expected==Result::Uncertain){
         auto other=f.stream;other.installationId=newId();
@@ -553,6 +576,6 @@ extern "C" int __wrap_linkat(int src,const char* name,int dst,const char* dest,i
 }
 int main(){
     ::umask(0077);
-    try{boundary();race();branches();crashes();faults();}
+    try{boundary();race();branches();crashes();faults();registrationStops();operationStops();}
     catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

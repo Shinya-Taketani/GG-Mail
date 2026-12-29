@@ -11,6 +11,9 @@ namespace fs=std::filesystem;
 QString hash(QByteArrayView bytes);
 QString pathString(const fs::path& p);
 QString key(const Obj& doc);
+// B を読み取り・結果確認・退避で採用する際の、所有者と履歴を含む照合。
+void validateRuleRestores(const fs::path& root,const QString& owner,const generation::Stream&,
+                          const generation::Snapshot&);
 struct Row {
     QString id;
     Obj state;
